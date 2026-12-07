@@ -18,6 +18,11 @@ function parseArgs(argv) {
     permissionTool: 'Write file',
     permissionKind: '',
     permissionPath: '',
+    concurrentPermissions: false,
+    cancelPermission: false,
+    commands: false,
+    commandsOnResume: false,
+    subagent: false,
     toolCall: false,
     unknownMethod: false,
     rpcError: false,
@@ -50,7 +55,12 @@ function parseArgs(argv) {
       opts.permissionKind = arg.slice('--permission-kind='.length);
     } else if (arg.startsWith('--permission-path=')) {
       opts.permissionPath = arg.slice('--permission-path='.length);
-    } else if (arg === '--tool-call') opts.toolCall = true;
+    } else if (arg === '--concurrent-permissions') opts.concurrentPermissions = true;
+    else if (arg === '--cancel-permission') opts.cancelPermission = true;
+    else if (arg === '--commands') opts.commands = true;
+    else if (arg === '--commands-on-resume') opts.commandsOnResume = true;
+    else if (arg === '--subagent') opts.subagent = true;
+    else if (arg === '--tool-call') opts.toolCall = true;
     else if (arg === '--unknown-method') opts.unknownMethod = true;
     else if (arg === '--rpc-error') opts.rpcError = true;
     else if (arg === '--premature-close') opts.prematureClose = true;
@@ -98,6 +108,25 @@ function askClient(method, params) {
   return new Promise((resolve) => {
     pendingAgentRequests.set(id, resolve);
     send({ jsonrpc: '2.0', id, method, params });
+  });
+}
+
+function sendAvailableCommands(sessionId) {
+  send({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId,
+      update: {
+        sessionUpdate: 'available_commands_update',
+        availableCommands: [
+          { name: 'review', description: 'Review changes', input: { hint: '<target>' } },
+          { name: 'compact', description: 'Compact conversation', input: null },
+          { name: 'bad cmd', description: 'Should be filtered' },
+          { name: 'review', description: 'Duplicate should be ignored' },
+        ],
+      },
+    },
   });
 }
 
@@ -167,6 +196,9 @@ rl.on('line', async (line) => {
       });
       return;
     }
+    if (opts.commandsOnResume) {
+      sendAvailableCommands(msg.params.sessionId);
+    }
     if (opts.replayText) {
       send({
         jsonrpc: '2.0',
@@ -190,6 +222,9 @@ rl.on('line', async (line) => {
 
   if (msg.method === 'session/load') {
     recordEvent({ type: 'session/load', params: msg.params });
+    if (opts.commandsOnResume) {
+      sendAvailableCommands(msg.params.sessionId);
+    }
     if (opts.replayText) {
       send({
         jsonrpc: '2.0',
@@ -260,6 +295,59 @@ rl.on('line', async (line) => {
     }
 
     const extraParts = [];
+    if (opts.commands) {
+      sendAvailableCommands(msg.params.sessionId);
+    }
+
+    if (opts.cancelPermission) {
+      const id = `agent-req-${nextAgentReqId++}`;
+      send({
+        jsonrpc: '2.0',
+        id,
+        method: 'session/request_permission',
+        params: {
+          sessionId: msg.params.sessionId,
+          toolCall: { toolCallId: 'tool-cancel-1', title: 'Cancelled tool', kind: 'execute' },
+          options: [
+            { optionId: 'allow-1', kind: 'allow_once', name: 'Allow once' },
+            { optionId: 'reject-1', kind: 'reject_once', name: 'Reject once' },
+          ],
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      send({
+        jsonrpc: '2.0',
+        method: '$/cancel_request',
+        params: { requestId: id },
+      });
+      extraParts.push('permCancelled=true');
+    }
+
+    if (opts.concurrentPermissions) {
+      const [resp1, resp2] = await Promise.all([
+        askClient('session/request_permission', {
+          sessionId: msg.params.sessionId,
+          toolCall: { toolCallId: 'tool-conc-1', title: 'First Bash', kind: 'execute' },
+          options: [
+            { optionId: 'allow-1', kind: 'allow_once', name: 'Allow once' },
+            { optionId: 'reject-1', kind: 'reject_once', name: 'Reject once' },
+          ],
+        }),
+        askClient('session/request_permission', {
+          sessionId: msg.params.sessionId,
+          toolCall: { toolCallId: 'tool-conc-2', title: 'Second Edit', kind: 'edit' },
+          options: [
+            { optionId: 'allow-2', kind: 'allow_once', name: 'Allow once' },
+            { optionId: 'reject-2', kind: 'reject_once', name: 'Reject once' },
+          ],
+        }),
+      ]);
+      recordEvent({ type: 'concurrent_permission_replies', replies: [resp1, resp2] });
+      extraParts.push(
+        `conc=${resp1.result?.outcome?.optionId ?? resp1.result?.outcome?.outcome}+${resp2.result?.outcome?.optionId ?? resp2.result?.outcome?.outcome}`,
+      );
+    }
+
     if (opts.permission) {
       const toolCall = {
         title: opts.permissionTool,
@@ -281,6 +369,99 @@ rl.on('line', async (line) => {
       extraParts.push(
         `perm=${permResp.result?.outcome?.optionId ?? permResp.result?.outcome?.outcome}`,
       );
+    }
+
+    if (opts.subagent) {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tool-parent-1',
+            title: 'Agent',
+            kind: 'other',
+            rawInput: { prompt: 'inspect files' },
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Subagent working... ' },
+            _meta: { claudeCode: { parentToolUseId: 'tool-parent-1' } },
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tool-child-1',
+            title: 'Read',
+            kind: 'read',
+            rawInput: { file_path: 'src/app.js' },
+            _meta: { claudeCode: { parentToolUseId: 'tool-parent-1', toolName: 'Read' } },
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tool-child-1',
+            status: 'completed',
+            content: [{ type: 'text', text: 'child output' }],
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'child-ses-99',
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Child session text' },
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Subagent done.' },
+            _meta: { claudeCode: { parentToolUseId: 'tool-parent-1' } },
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tool-parent-1',
+            status: 'completed',
+            content: [{ type: 'text', text: 'subagent summary' }],
+          },
+        },
+      });
     }
 
     if (opts.toolCall) {

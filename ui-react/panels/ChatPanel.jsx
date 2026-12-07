@@ -32,13 +32,15 @@ const FAILURE_WORDS = {
   api_error: '{name} returned an error.',
   exited: '{name} stopped unexpectedly.',
 };
-// Why a send or a stop was refused, by the server's reason (`errors[0]`) or, with none, its code.
+// Why a send, stop, or permission response was refused, by the server's reason (`errors[0]`) or code.
 const REFUSAL_WORDS = {
   chat_busy: 'A turn is already running in this chat.',
   session_running: 'This session is running outside the chat.',
   session_not_found: 'That session could not be found.',
   too_many_turns: 'Four chats are already replying. Wait for one to finish.',
   no_turn: 'There is no turn to stop.',
+  permission_not_found: 'That permission request is no longer pending.',
+  INVALID_PERMISSION: 'That permission response is not valid.',
   listing_unavailable: '{name} status is unavailable.',
   live_at_resume: 'The {name} session is still running.',
   spawn_failed: 'Could not start {name}. Is the {command} command installed?',
@@ -96,12 +98,22 @@ function stateLabel(view) {
 }
 
 // Why the composer waits, in words: nothing when it does not.
-function blockedReason({ unavailable, sending, loading, outside, working }, harness) {
+function blockedReason(
+  { unavailable, sending, loading, outside, working, awaitingPermission },
+  harness,
+) {
   if (unavailable) return say(UNAVAILABLE_WORDS, harness);
   if (sending) return 'Sending…';
   if (loading) return 'Loading the conversation…';
   if (outside) return OUTSIDE_WORDS;
+  if (awaitingPermission) return 'Waiting for your permission decision…';
   return working ? say('{name} is replying. Stop the turn to write again.', harness) : '';
+}
+
+function permissionOptionClass(kind) {
+  if (kind === 'allow_once') return 'primary';
+  if (kind === 'reject_once' || kind === 'reject_always') return 'danger';
+  return '';
 }
 
 function ChatList({ chats, session }) {
@@ -140,23 +152,34 @@ function ChatList({ chats, session }) {
 }
 
 // The conversation with one session, or the empty page of a chat not yet sent (no `session`). The
-// composer is a form: Enter sends, Shift+Enter is a new line. While a turn runs or the session is
-// working outside the chat it is read-only and says why in words; it stays aria-disabled, not
-// disabled, so the focus the writer had is still there when the turn ends.
+// composer is a form: Enter sends, Shift+Enter is a new line, and `/` opens matching session slash
+// commands. While a turn runs or the session is working outside the chat it is read-only and says
+// why in words; it stays aria-disabled, not disabled, so the focus the writer had is still there
+// when the turn ends.
 function ChatConversation({ active, session, chats, focusOnMount }) {
   const harness = useHarness();
-  const { view, error, send, stop, refresh } = useChatSession({ active, session });
+  const { view, error, send, stop, respondPermission, refresh } = useChatSession({
+    active,
+    session,
+  });
   const [acpPref, setAcpPref] = useState(() => getAcpPreference());
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [problem, setProblem] = useState('');
   const [copyState, setCopyState] = useState('');
+  const [menuDismissed, setMenuDismissed] = useState(false);
+  const [slashNav, setSlashNav] = useState({ query: '', index: 0 });
+  const [submittingPermissions, setSubmittingPermissions] = useState(() => new Set());
+  const [dismissedPermissions, setDismissedPermissions] = useState(() => new Set());
+  const [permissionErrors, setPermissionErrors] = useState({});
   const fieldId = useId();
   const reasonId = useId();
+  const menuId = useId();
   const sendingNow = useRef(false);
   const copyTimer = useRef(null);
   const field = useRef(null);
+  const menuRef = useRef(null);
   const announcement = useTurnChanges(view, notifyClaudeTicketsChanged);
 
   useEffect(() => () => clearTimeout(copyTimer.current), []);
@@ -178,7 +201,14 @@ function ChatConversation({ active, session, chats, focusOnMount }) {
   const activeAcp = view?.acp ?? listedChat?.acp;
   const unavailable = !can(harness, 'chat');
   const blocked = sending || loading || working || unavailable;
-  const reason = blockedReason({ unavailable, sending, loading, outside, working }, harness);
+  const pendingPermissions = (view?.permissions ?? []).filter(
+    (perm) => !dismissedPermissions.has(perm.requestId),
+  );
+  const awaitingPermission = pendingPermissions.length > 0;
+  const reason = blockedReason(
+    { unavailable, sending, loading, outside, working, awaitingPermission },
+    harness,
+  );
   const lastUser = view?.items.findLast(({ kind }) => kind === 'user');
   const retryable = !working && ['stopped', 'failed'].includes(view?.turn?.outcome) && lastUser;
   const note = view && !working ? turnNote(view.turn, harness) : '';
@@ -194,12 +224,45 @@ function ChatConversation({ active, session, chats, focusOnMount }) {
   const controls =
     1 + Number(live) + Number(Boolean(retryable)) + Number(outside || Boolean(error));
 
+  const commands = useMemo(() => view?.commands ?? [], [view?.commands]);
+  const slashMatch = !blocked && commands.length > 0 ? text.match(/^\/([^\s]*)$/) : null;
+  const slashQuery = slashMatch ? slashMatch[1].toLowerCase() : null;
+  const filteredCommands = useMemo(() => {
+    if (slashQuery === null) return [];
+    const starts = [];
+    const contains = [];
+    for (const cmd of commands) {
+      const lower = cmd.name.toLowerCase();
+      if (lower.startsWith(slashQuery)) starts.push(cmd);
+      else if (lower.includes(slashQuery)) contains.push(cmd);
+    }
+    return [...starts, ...contains];
+  }, [commands, slashQuery]);
+  const menuOpen = Boolean(slashMatch && filteredCommands.length > 0 && !menuDismissed);
+  const rawActiveIndex = slashNav.query === slashQuery ? slashNav.index : 0;
+  const activeIndex =
+    filteredCommands.length > 0 ? Math.min(rawActiveIndex, filteredCommands.length - 1) : 0;
+  const activeOptionId = menuOpen ? `${menuId}-${filteredCommands[activeIndex].name}` : undefined;
+
+  const selectCommand = (cmd) => {
+    if (!cmd) return;
+    setText(`/${cmd.name} `);
+    setMenuDismissed(false);
+    setSlashNav({ query: '', index: 0 });
+    field.current?.focus();
+  };
+
   // A chat started from here is this component again under its own key: the writer keeps the focus.
   useEffect(() => {
     if (!focusOnMount.current) return;
     focusOnMount.current = false;
     field.current.focus();
   }, [focusOnMount]);
+
+  useEffect(() => {
+    if (!menuOpen || !activeOptionId) return;
+    menuRef.current?.querySelector('[data-active="true"]')?.scrollIntoView?.({ block: 'nearest' });
+  }, [menuOpen, activeOptionId]);
 
   // Sends `message`; true once the turn has started. A new chat then moves to its own address. One
   // send at a time: a second submit in the same tick is not a second message.
@@ -234,6 +297,38 @@ function ChatConversation({ active, session, chats, focusOnMount }) {
     const result = await stop();
     setStopping(false);
     if (!result.ok) setProblem(refusal(result, 'Could not stop the turn.', harness));
+  };
+  const submitPermission = async (requestId, decision) => {
+    if (submittingPermissions.has(requestId)) return;
+    setSubmittingPermissions((prev) => new Set(prev).add(requestId));
+    setPermissionErrors((prev) => {
+      if (!prev[requestId]) return prev;
+      const next = { ...prev };
+      delete next[requestId];
+      return next;
+    });
+    const result = await respondPermission({ requestId, ...decision });
+    setSubmittingPermissions((prev) => {
+      const next = new Set(prev);
+      next.delete(requestId);
+      return next;
+    });
+    if (!result.ok) {
+      const code = result.errors?.[0];
+      if (result.status === 409 && (code === 'permission_not_found' || code === 'no_turn')) {
+        setDismissedPermissions((prev) => new Set(prev).add(requestId));
+        if (code === 'no_turn') refresh();
+        return;
+      }
+      setPermissionErrors((prev) => ({
+        ...prev,
+        [requestId]: refusal(
+          result,
+          result.error || 'Could not submit the permission decision.',
+          harness,
+        ),
+      }));
+    }
   };
 
   return (
@@ -335,7 +430,12 @@ function ChatConversation({ active, session, chats, focusOnMount }) {
       </p>
       {view?.truncated && <p className="chat-note">Only the latest messages are shown.</p>}
       {view ? (
-        <ChatLog key={view.session} items={view.items} tail={view.tail} />
+        <ChatLog
+          key={view.session}
+          items={view.items}
+          tail={view.tail}
+          subagentTails={view.subagentTails}
+        />
       ) : (
         <p className="chat-empty" data-testid="chat-empty">
           {session
@@ -353,6 +453,79 @@ function ChatConversation({ active, session, chats, focusOnMount }) {
           {note}
         </p>
       )}
+      {pendingPermissions.length > 0 && (
+        <div className="chat-permissions" data-testid="chat-permissions">
+          {pendingPermissions.map((perm) => {
+            const busy = submittingPermissions.has(perm.requestId);
+            const tool = perm.toolCall;
+            const title = tool?.title || tool?.name || 'Tool call';
+            const showSubName = tool?.name && tool?.title && tool.title !== tool.name;
+            const locations = Array.isArray(tool?.locations)
+              ? tool.locations.map((loc) => loc?.path || loc).filter(Boolean)
+              : [];
+            return (
+              <section
+                key={perm.requestId}
+                className="chat-permission-card"
+                aria-label={`Permission request: ${title}`}
+                data-testid={`chat-permission-${perm.requestId}`}
+              >
+                <header className="chat-permission-head">
+                  <span className="chat-permission-badge">Permission requested</span>
+                  <strong className="chat-permission-title">{title}</strong>
+                  {showSubName && <span className="chat-permission-tool">{tool.name}</span>}
+                  {tool?.kind && <span className="chat-permission-kind">{tool.kind}</span>}
+                </header>
+                {locations.length > 0 && (
+                  <div className="chat-permission-locations">
+                    {locations.map((loc) => (
+                      <code key={loc} className="chat-permission-location">
+                        {loc}
+                      </code>
+                    ))}
+                  </div>
+                )}
+                {tool?.input && (
+                  <div className="chat-permission-input">
+                    <pre>{tool.input}</pre>
+                    {tool.truncated && <p className="chat-tool-cut">Shortened for display.</p>}
+                  </div>
+                )}
+                {permissionErrors[perm.requestId] && (
+                  <p
+                    className="chat-turn-note"
+                    role="alert"
+                    data-testid={`chat-permission-${perm.requestId}-error`}
+                  >
+                    {permissionErrors[perm.requestId]}
+                  </p>
+                )}
+                <div className="chat-permission-actions">
+                  {perm.options.map((opt) => (
+                    <Button
+                      key={opt.optionId}
+                      className={permissionOptionClass(opt.kind)}
+                      disabled={busy}
+                      data-testid={`chat-permission-${perm.requestId}-option-${opt.optionId}`}
+                      onClick={() => submitPermission(perm.requestId, { optionId: opt.optionId })}
+                    >
+                      {opt.name || opt.optionId}
+                    </Button>
+                  ))}
+                  <Button
+                    className="subtle"
+                    disabled={busy}
+                    data-testid={`chat-permission-${perm.requestId}-cancel`}
+                    onClick={() => submitPermission(perm.requestId, { outcome: 'cancelled' })}
+                  >
+                    Cancel
+                  </Button>
+                </div>
+              </section>
+            );
+          })}
+        </div>
+      )}
       <form className="chat-composer" onSubmit={submit}>
         <label className="sr-only" htmlFor={fieldId}>
           Message
@@ -368,6 +541,38 @@ function ChatConversation({ active, session, chats, focusOnMount }) {
           </p>
         )}
         <div className="chat-field" data-controls={controls}>
+          {menuOpen && (
+            <div
+              ref={menuRef}
+              id={menuId}
+              className="chat-slash-menu"
+              role="listbox"
+              aria-label="Slash commands"
+              data-testid="chat-slash-menu"
+            >
+              {filteredCommands.map((cmd, idx) => {
+                const activeOption = idx === activeIndex;
+                return (
+                  <button
+                    key={cmd.name}
+                    type="button"
+                    id={`${menuId}-${cmd.name}`}
+                    className="chat-slash-option"
+                    role="option"
+                    aria-selected={activeOption}
+                    data-active={activeOption ? 'true' : undefined}
+                    data-testid={`chat-slash-option-${cmd.name}`}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => selectCommand(cmd)}
+                  >
+                    <span className="chat-slash-name">/{cmd.name}</span>
+                    {cmd.inputHint && <span className="chat-slash-hint">{cmd.inputHint}</span>}
+                    {cmd.description && <span className="chat-slash-desc">{cmd.description}</span>}
+                  </button>
+                );
+              })}
+            </div>
+          )}
           <textarea
             id={fieldId}
             ref={field}
@@ -376,9 +581,53 @@ function ChatConversation({ active, session, chats, focusOnMount }) {
             readOnly={blocked}
             aria-disabled={blocked || undefined}
             aria-describedby={reason ? reasonId : undefined}
-            placeholder={say('Message {name}', harness)}
-            onChange={(event) => setText(event.target.value)}
+            aria-autocomplete={commands.length > 0 ? 'list' : undefined}
+            aria-expanded={menuOpen ? 'true' : undefined}
+            aria-controls={menuOpen ? menuId : undefined}
+            aria-activedescendant={activeOptionId}
+            placeholder={
+              commands.length > 0
+                ? `${say('Message {name}', harness)} (type / for commands)`
+                : say('Message {name}', harness)
+            }
+            onChange={(event) => {
+              setText(event.target.value);
+              setMenuDismissed(false);
+            }}
             onKeyDown={(event) => {
+              if (menuOpen) {
+                if (event.key === 'ArrowDown') {
+                  event.preventDefault();
+                  setSlashNav({
+                    query: slashQuery ?? '',
+                    index: (activeIndex + 1) % filteredCommands.length,
+                  });
+                  return;
+                }
+                if (event.key === 'ArrowUp') {
+                  event.preventDefault();
+                  setSlashNav({
+                    query: slashQuery ?? '',
+                    index: (activeIndex - 1 + filteredCommands.length) % filteredCommands.length,
+                  });
+                  return;
+                }
+                if (event.key === 'Escape') {
+                  event.preventDefault();
+                  setMenuDismissed(true);
+                  return;
+                }
+                if (event.key === 'Tab') {
+                  event.preventDefault();
+                  selectCommand(filteredCommands[activeIndex]);
+                  return;
+                }
+                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  selectCommand(filteredCommands[activeIndex]);
+                  return;
+                }
+              }
               if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
               event.preventDefault();
               event.currentTarget.form.requestSubmit();
@@ -420,7 +669,7 @@ function ChatConversation({ active, session, chats, focusOnMount }) {
 }
 
 // The Chat screen: the standalone chats on the left, one conversation on the right. `session` is the
-// chat the address names (`#/chat?session=<uuid>`), or null for a new one. The conversation is keyed by
+// chat the address names (`#/chat?session=<id>`), or null for a new one. The conversation is keyed by
 // it, so another chat starts from nothing: no transcript, draft or Retry of the last one. Its stream is
 // open only while this screen is.
 export function ChatPanel({ active, session }) {

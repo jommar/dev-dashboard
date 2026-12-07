@@ -586,3 +586,209 @@ test('start() cancel() aborts an in-flight turn and startupTimeoutMs bounds hand
   );
   fakeChild.emit('close', 1);
 });
+
+test('interactive permissionMode handles concurrent requests, shorthand/reject outcomes, invalid optionId, and permissionFilter fail-closed', async () => {
+  const client = createAcpClient();
+
+  // Concurrent permissions answered out of order
+  const seenConcurrent = [];
+  const concRes = await client.call({
+    command: process.execPath,
+    args: [MOCK_AGENT, '--stdio', '--concurrent-permissions'],
+    cwd: WORK_DIR,
+    prompt: 'conc',
+    permissionMode: 'interactive',
+    onPermissionRequest: async ({ rpcId, toolCall, options }) => {
+      seenConcurrent.push({ rpcId, title: toolCall.title, options });
+      if (toolCall.title === 'First Bash') {
+        await new Promise((r) => setTimeout(r, 30));
+        return { outcome: 'selected', optionId: 'allow-1' };
+      }
+      return { outcome: { outcome: 'selected', optionId: 'reject-2' } };
+    },
+  });
+  assert.equal(seenConcurrent.length, 2);
+  assert.equal(concRes.text, '[mock-acp] conc (conc=allow-1+reject-2)');
+  assert.deepEqual(concRes.denials, ['Second']);
+
+  // Invalid optionId falls back to cancelled and records denial
+  const invalidRes = await client.call({
+    command: process.execPath,
+    args: [MOCK_AGENT, '--stdio', '--permission-tool=Bash'],
+    cwd: WORK_DIR,
+    prompt: 'bad-opt',
+    permissionMode: 'interactive',
+    onPermissionRequest: async () => ({
+      outcome: { outcome: 'selected', optionId: 'nonexistent' },
+    }),
+  });
+  assert.equal(invalidRes.text, '[mock-acp] bad-opt (perm=cancelled)');
+  assert.deepEqual(invalidRes.denials, ['Bash']);
+
+  // permissionFilter fail-closed denies without calling onPermissionRequest
+  let handlerCalled = false;
+  const filteredRes = await client.call({
+    command: process.execPath,
+    args: [MOCK_AGENT, '--stdio', '--permission-tool=Bash', '--permission-kind=execute'],
+    cwd: WORK_DIR,
+    prompt: 'filtered',
+    permissionMode: 'interactive',
+    permissionFilter: () => false,
+    onPermissionRequest: async () => {
+      handlerCalled = true;
+      return { outcome: { outcome: 'selected', optionId: 'allow-1' } };
+    },
+  });
+  assert.equal(handlerCalled, false);
+  assert.equal(filteredRes.text, '[mock-acp] filtered (perm=reject-1)');
+  assert.deepEqual(filteredRes.denials, ['Bash']);
+});
+
+test('interactive permission handles $/cancel_request, duplicate rpcId guard, and turn cancel abort', async () => {
+  // Real mock agent $/cancel_request notification
+  let permSignalAborted = false;
+  const client = createAcpClient();
+  const cancelRes = await client.call({
+    command: process.execPath,
+    args: [MOCK_AGENT, '--stdio', '--cancel-permission'],
+    cwd: WORK_DIR,
+    prompt: 'agent-cancel',
+    permissionMode: 'interactive',
+    onPermissionRequest: ({ signal }) =>
+      new Promise((resolve) => {
+        signal.addEventListener(
+          'abort',
+          () => {
+            permSignalAborted = true;
+            resolve({ outcome: { outcome: 'cancelled' } });
+          },
+          { once: true },
+        );
+      }),
+  });
+  assert.equal(permSignalAborted, true);
+  assert.equal(cancelRes.text, '[mock-acp] agent-cancel (permCancelled=true)');
+
+  // Fake child tests: duplicate rpcId ignored, $/cancel_request sends no RPC reply, turn cancel aborts signal
+  const fakeChild = new EventEmitter();
+  fakeChild.pid = 888;
+  fakeChild.stdin = new PassThrough();
+  fakeChild.stdout = new PassThrough();
+  fakeChild.stderr = new PassThrough();
+  fakeChild.kill = () => {};
+  const written = [];
+  fakeChild.stdin.on('data', (chunk) => written.push(chunk.toString('utf8')));
+
+  const fakeClient = createAcpClient({ spawn: () => fakeChild, log: () => {} });
+  let permCalls = 0;
+  let capturedSignal = null;
+  const started = await (async () => {
+    const startP = fakeClient.start({
+      command: 'fake',
+      args: [],
+      cwd: WORK_DIR,
+      prompt: 'dup-and-cancel',
+      permissionMode: 'interactive',
+      onPermissionRequest: ({ signal }) => {
+        permCalls += 1;
+        capturedSignal = signal;
+        return new Promise(() => {});
+      },
+    });
+    await new Promise((r) => setImmediate(r));
+    fakeChild.stdout.write(
+      `${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1, agentCapabilities: {} } })}\n`,
+    );
+    await new Promise((r) => setImmediate(r));
+    fakeChild.stdout.write(
+      `${JSON.stringify({ jsonrpc: '2.0', id: 2, result: { sessionId: 'ses-dup' } })}\n`,
+    );
+    return startP;
+  })();
+
+  // Send two permission requests with same id -> second is ignored
+  const permReq = {
+    jsonrpc: '2.0',
+    id: 'dup-id-1',
+    method: 'session/request_permission',
+    params: {
+      sessionId: 'ses-dup',
+      toolCall: { title: 'Write' },
+      options: [{ optionId: 'allow-1', kind: 'allow_once', name: 'Allow' }],
+    },
+  };
+  fakeChild.stdout.write(`${JSON.stringify(permReq)}\n${JSON.stringify(permReq)}\n`);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(permCalls, 1);
+  assert.equal(capturedSignal.aborted, false);
+
+  // Agent sends $/cancel_request -> aborts signal and sends NO JSON-RPC reply for dup-id-1
+  fakeChild.stdout.write(
+    `${JSON.stringify({ jsonrpc: '2.0', method: '$/cancel_request', params: { requestId: 'dup-id-1' } })}\n`,
+  );
+  await new Promise((r) => setImmediate(r));
+  assert.equal(capturedSignal.aborted, true);
+  assert.equal(
+    written.some((line) => line.includes('"dup-id-1"')),
+    false,
+  );
+
+  // Second permission request aborted when turn is cancelled
+  let secondAborted = false;
+  fakeChild.stdout.write(`${JSON.stringify({ ...permReq, id: 'perm-2' })}\n`);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(permCalls, 2);
+  capturedSignal.addEventListener('abort', () => {
+    secondAborted = true;
+  });
+  started.cancel('user_cancel');
+  assert.equal(secondAborted, true);
+  await assert.rejects(
+    () => started.done,
+    (err) => err.acpReason === 'acp_cancelled',
+  );
+  fakeChild.emit('close', 0);
+});
+
+test('available_commands_update is captured during resume suppressText and subagent chunks stay isolated from onText/result.text', async () => {
+  const client = createAcpClient();
+  const commandLists = [];
+  const topText = [];
+  const updates = [];
+
+  const res = await client.call({
+    command: process.execPath,
+    args: [
+      MOCK_AGENT,
+      '--stdio',
+      '--commands-on-resume',
+      '--replay-text=REPLAY_NOISE ',
+      '--subagent',
+    ],
+    cwd: WORK_DIR,
+    prompt: 'check subagents and commands',
+    sessionId: 'ses-cmd-sub',
+    onCommands: (cmds) => commandLists.push(cmds),
+    onText: (chunk) => topText.push(chunk),
+    onUpdate: (update, msgSessionId) => updates.push({ update, msgSessionId }),
+  });
+
+  assert.equal(commandLists.length, 1);
+  assert.deepEqual(commandLists[0], [
+    { name: 'review', description: 'Review changes', inputHint: '<target>' },
+    { name: 'compact', description: 'Compact conversation' },
+  ]);
+  assert.equal(res.text, '[mock-acp] check subagents and commands');
+  assert.equal(topText.join(''), res.text);
+  assert.equal(res.text.includes('Subagent working'), false);
+  assert.equal(res.text.includes('Child session text'), false);
+  assert.equal(res.text.includes('REPLAY_NOISE'), false);
+  assert.ok(
+    updates.some(
+      (u) =>
+        u.update?.sessionUpdate === 'agent_message_chunk' &&
+        u.msgSessionId === 'child-ses-99' &&
+        u.update?.content?.text === 'Child session text',
+    ),
+  );
+});

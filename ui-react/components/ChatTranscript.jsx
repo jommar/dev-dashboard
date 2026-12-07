@@ -1,11 +1,13 @@
-// ChatTranscript.jsx — the conversation of the Chat screen: messages, collapsible tool chips and the
-// reply being written. A message and a chip are memoized on their item, and the reducer keeps every
-// item it did not change, so a streamed delta re-renders only the live tail. The assistant's text is
-// Markdown (MarkdownView, with a Copy button on each code block); the user's is plain text.
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
+// ChatTranscript.jsx — the conversation of the Chat screen: messages, collapsible tool chips,
+// inline collapsible subagent trees, and the reply being written. A message and a chip are memoized
+// on their item, and the reducer keeps every item it did not change, so a streamed delta
+// re-renders only the live tail. The assistant's text is Markdown (MarkdownView, with a Copy button
+// on each code block); the user's is plain text.
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { MarkdownView } from './MarkdownView.jsx';
 import { Button } from './Primitives.jsx';
 import { useHarness } from '../lib/harness-context.js';
+import { buildChatTree } from '../../ui/chat-stream.js';
 import { copyText } from '../../ui/dom.js';
 
 // How long "Copied" shows on a copy button.
@@ -79,10 +81,12 @@ const ChatMessage = memo(function ChatMessage({ item }) {
 // The status is a word, never colour alone.
 const ChatToolChip = memo(function ChatToolChip({ item }) {
   const status = !item.result ? 'running' : item.result.isError ? 'failed' : 'done';
+  const subtitle = item.title && item.title !== item.name ? item.title : '';
   return (
     <details className="chat-tool" data-status={status} data-testid={`chat-tool-${item.id}`}>
       <summary>
         <span className="chat-tool-name">{item.name}</span>
+        {subtitle && <span className="chat-tool-subtitle">{subtitle}</span>}
         <span className="chat-tool-status">{status}</span>
       </summary>
       <div className="chat-tool-body">
@@ -100,21 +104,100 @@ const ChatToolChip = memo(function ChatToolChip({ item }) {
   );
 });
 
+function ChatTail({ text, parentId }) {
+  const { name } = useHarness();
+  return (
+    <div
+      className="chat-message"
+      data-kind="assistant"
+      data-subagent={parentId ? 'true' : undefined}
+    >
+      <span className="chat-who">{parentId ? 'Subagent' : name}</span>
+      <p className="chat-plain" data-testid={parentId ? `chat-tail-${parentId}` : 'chat-tail'}>
+        {text}
+      </p>
+    </div>
+  );
+}
+
+function SubagentBranch({ node, label, task, status }) {
+  // Controlled React state initialized to true so nested subagent activity is visible inline on
+  // initial mount (live or reloaded) and preserves user toggle state across streaming updates.
+  const [expanded, setExpanded] = useState(true);
+  const count = node.children.length;
+  const countLabel =
+    count > 0
+      ? `${count} ${count === 1 ? 'step' : 'steps'}${node.tail ? ' · live' : ''}`
+      : 'streaming';
+
+  return (
+    <details
+      className="chat-subagent-tree"
+      data-testid={`chat-subagent-tree-${node.item.id}`}
+      open={expanded}
+      onToggle={(event) => setExpanded(event.currentTarget.open)}
+    >
+      <summary className="chat-subagent-summary">
+        <span className="chat-subagent-label">{label}</span>
+        {task && <span className="chat-subagent-task">{task}</span>}
+        <span className="chat-subagent-count">{countLabel}</span>
+        <span className="chat-subagent-status" data-status={status}>
+          {status}
+        </span>
+      </summary>
+      <div className="chat-subagent-children">
+        {node.children.map((child) => (
+          <TranscriptNode key={child.item.id} node={child} />
+        ))}
+        {node.tail && <ChatTail text={node.tail} parentId={node.item.id} />}
+      </div>
+    </details>
+  );
+}
+
+function TranscriptNode({ node }) {
+  const { item, children, tail } = node;
+  if (item.kind === 'subagent') {
+    const status = item.status || (tail ? 'running' : 'done');
+    return (
+      <SubagentBranch
+        node={node}
+        label={item.name || 'Subagent'}
+        task={item.task && item.task !== item.id ? item.task : ''}
+        status={status}
+      />
+    );
+  }
+  if (item.kind === 'tool') {
+    if (children.length === 0 && !tail) {
+      return <ChatToolChip item={item} />;
+    }
+    const status = !item.result ? 'running' : item.result.isError ? 'failed' : 'done';
+    return (
+      <div className="chat-tree-node" data-testid={`chat-tree-node-${item.id}`}>
+        <ChatToolChip item={item} />
+        <SubagentBranch node={node} label="Subagent" task="" status={status} />
+      </div>
+    );
+  }
+  return <ChatMessage item={item} />;
+}
+
 // The scrolling log. It follows new output only while the reader is at the bottom, so scrolling up
 // to read is never undone, except when a message of the reader's own arrives. It is announced by the screen's one status line, not as it streams
 // (`aria-live="off"`), and it takes focus so the keyboard can scroll it.
-export function ChatLog({ items, tail }) {
-  const { name } = useHarness();
+export function ChatLog({ items, tail, subagentTails = {} }) {
   const log = useRef(null);
   const following = useRef(true);
   const lastSent = useRef(null);
+  const tree = useMemo(() => buildChatTree(items, subagentTails), [items, subagentTails]);
   useLayoutEffect(() => {
     // Sending a message is asking to see the answer, wherever the reader had scrolled to.
     const sent = items.findLast(({ kind }) => kind === 'user')?.id;
     if (sent !== lastSent.current) following.current = true;
     lastSent.current = sent;
     if (following.current) log.current.scrollTop = log.current.scrollHeight;
-  }, [items, tail]);
+  }, [items, tail, subagentTails]);
   return (
     <div
       ref={log}
@@ -129,21 +212,10 @@ export function ChatLog({ items, tail }) {
         following.current = scrollHeight - scrollTop - clientHeight <= FOLLOW_SLACK_PX;
       }}
     >
-      {items.map((item) =>
-        item.kind === 'tool' ? (
-          <ChatToolChip key={item.id} item={item} />
-        ) : (
-          <ChatMessage key={item.id} item={item} />
-        ),
-      )}
-      {tail && (
-        <div className="chat-message" data-kind="assistant">
-          <span className="chat-who">{name}</span>
-          <p className="chat-plain" data-testid="chat-tail">
-            {tail}
-          </p>
-        </div>
-      )}
+      {tree.map((node) => (
+        <TranscriptNode key={node.item.id} node={node} />
+      ))}
+      {tail && <ChatTail text={tail} />}
     </div>
   );
 }

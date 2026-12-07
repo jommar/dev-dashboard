@@ -382,6 +382,16 @@ export const sendChat = (message, session, { agent, command } = {}) =>
   });
 export const stopChat = (session) =>
   watchRequest('/api/claude/chat/stop', { method: 'POST', body: { session } });
+export const respondChatPermission = ({ session, requestId, optionId, outcome }) =>
+  watchRequest('/api/claude/chat/permission', {
+    method: 'POST',
+    body: {
+      session,
+      requestId,
+      ...(optionId !== undefined && { optionId }),
+      ...(outcome !== undefined && { outcome }),
+    },
+  });
 // Ends the process of a listed session the CLI still labels working (the Sessions drawer's Stop).
 export const stopSession = (session) =>
   watchRequest('/api/claude/stop', { method: 'POST', body: { session } });

@@ -575,6 +575,10 @@ export function createHttpHandler({ settings, manager, integrations = {} }) {
       const { session } = await readJson(req);
       return claudeChat.stop({ session });
     },
+    'POST /api/claude/chat/permission': async (req) => {
+      const { session, requestId, optionId, outcome } = await readJson(req);
+      return claudeChat.respondPermission({ session, requestId, optionId, outcome });
+    },
     // Ends the process of a listed session the CLI still labels `working` (the Sessions drawer's Stop).
     'POST /api/claude/stop': async (req) => {
       const { session } = await readJson(req);
@@ -1149,6 +1153,7 @@ export function createHttpHandler({ settings, manager, integrations = {} }) {
         'INVALID_LINK',
         'INVALID_SESSION',
         'INVALID_MESSAGE',
+        'INVALID_PERMISSION',
         'INVALID_AGENT',
         'ACP_CANCELLED',
         'WATCH_DISABLED',

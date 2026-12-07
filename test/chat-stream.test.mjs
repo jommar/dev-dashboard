@@ -5,6 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildChatTree,
   chatReducer,
   chatSessionFromQuery,
   costLabel,
@@ -213,4 +214,168 @@ test('chatSessionFromQuery accepts UUIDs and safe opaque ACP session IDs', () =>
   for (const bad of ['', 'bad..id', 'a/b', 'has space', 'x'.repeat(129)]) {
     assert.equal(chatSessionFromQuery(`?session=${encodeURIComponent(bad)}`), null);
   }
+});
+
+test('chatReducer tracks session commands from hello and commands events', () => {
+  const cmd1 = [{ name: 'review', description: 'Review PR', inputHint: '<pr>' }];
+  const cmd2 = [{ name: 'plan', description: 'Plan work' }];
+  let view = say(null, 'hello', hello({ commands: cmd1 }));
+  assert.deepEqual(view.commands, cmd1);
+
+  view = say(view, 'commands', { commands: cmd2 });
+  assert.deepEqual(view.commands, cmd2);
+
+  // Explicit empty array replaces previous commands.
+  view = say(view, 'commands', { commands: [] });
+  assert.deepEqual(view.commands, []);
+
+  // Commands before hello are ignored.
+  assert.equal(say(null, 'commands', { commands: cmd1 }), null);
+});
+
+test('chatReducer tracks pending interactive permissions across hello, permission, and idle', () => {
+  const perm1 = {
+    requestId: 'req-1',
+    status: 'pending',
+    toolCall: { toolCallId: 't1', name: 'Bash', title: 'Run tests', kind: 'execute' },
+    options: [{ optionId: 'allow-1', kind: 'allow_once', name: 'Allow once' }],
+    createdAt: '2026-12-07T00:00:00.000Z',
+  };
+  const perm2 = {
+    requestId: 'req-2',
+    status: 'pending',
+    toolCall: { toolCallId: 't2', name: 'Write', title: 'Write file', kind: 'edit' },
+    options: [{ optionId: 'allow-2', kind: 'allow_once', name: 'Allow once' }],
+    createdAt: '2026-12-07T00:00:01.000Z',
+  };
+
+  let view = frozen(
+    say(null, 'hello', hello({ state: 'working', live: true, pendingPermissions: [perm1] })),
+  );
+  assert.deepEqual(view.permissions, [perm1]);
+
+  // Upsert perm2 concurrently without disturbing perm1.
+  view = frozen(say(view, 'permission', perm2));
+  assert.deepEqual(view.permissions, [perm1, perm2]);
+
+  // Resolve perm1 -> only perm2 remains.
+  view = frozen(
+    say(view, 'permission', { requestId: 'req-1', status: 'resolved', optionId: 'allow-1' }),
+  );
+  assert.deepEqual(view.permissions, [perm2]);
+
+  // Idle clears any remaining permissions.
+  view = say(view, 'state', {
+    state: 'idle',
+    turn: { outcome: 'stopped', reason: null, error: null, denials: [], costUsd: null },
+  });
+  assert.deepEqual(view.permissions, []);
+});
+
+test('chatReducer isolates subagent delta tails by parentId and flushes them on assistant item or idle', () => {
+  let view = frozen(say(null, 'hello', hello({ state: 'working', live: true })));
+  view = frozen(say(view, 'delta', { text: 'Top ' }));
+  view = frozen(say(view, 'delta', { text: 'Sub1 ', parentId: 'toolu_p1' }));
+  view = frozen(say(view, 'delta', { text: 'part2', parentId: 'toolu_p1' }));
+  view = frozen(say(view, 'delta', { text: 'Sub2', parentId: 'toolu_p2' }));
+
+  assert.equal(view.tail, 'Top ');
+  assert.deepEqual(view.subagentTails, { toolu_p1: 'Sub1 part2', toolu_p2: 'Sub2' });
+
+  // Finalizing subagent assistant item clears only that parentId's tail.
+  view = frozen(
+    say(view, 'item', {
+      item: { id: 'sub-a1', kind: 'assistant', text: 'Sub1 part2', parentId: 'toolu_p1' },
+    }),
+  );
+  assert.equal(view.tail, 'Top ');
+  assert.deepEqual(view.subagentTails, { toolu_p2: 'Sub2' });
+
+  // Idle flushes both top-level tail and remaining subagentTails.
+  const idle = say(view, 'state', {
+    state: 'idle',
+    turn: { outcome: 'stopped', reason: null, error: null, denials: [], costUsd: null },
+  });
+  assert.equal(idle.tail, '');
+  assert.deepEqual(idle.subagentTails, {});
+  assert.equal(idle.items.at(-2).kind, 'assistant');
+  assert.equal(idle.items.at(-2).text, 'Top ');
+  assert.equal(idle.items.at(-1).kind, 'assistant');
+  assert.equal(idle.items.at(-1).parentId, 'toolu_p2');
+  assert.equal(idle.items.at(-1).text, 'Sub2');
+});
+
+test('createChatStream forwards commands and permission events only after hello', () => {
+  const source = fakeSource();
+  const stream = createChatStream({ open: () => source });
+  const heard = [];
+  stream.listen((event) => heard.push(event));
+
+  source.say('commands', { commands: [{ name: 'ignored' }] });
+  source.say('permission', { requestId: 'r0', status: 'pending' });
+  assert.deepEqual(heard, []);
+
+  source.say('hello', hello());
+  source.say('commands', { commands: [{ name: 'review' }] });
+  source.say('permission', { requestId: 'r1', status: 'pending', options: [] });
+  assert.deepEqual(
+    heard.map((e) => e.type),
+    ['hello', 'commands', 'permission'],
+  );
+});
+
+test('buildChatTree groups nested subagent items, attaches live tails, synthesizes missing parents, and resists cycles', () => {
+  const items = [
+    { id: 'u1', kind: 'user', text: 'Investigate' },
+    { id: 't1', kind: 'tool', name: 'Agent', input: '{}', result: null },
+    {
+      id: 't2',
+      kind: 'tool',
+      name: 'Read',
+      input: '{}',
+      result: { text: 'ok', isError: false },
+      parentId: 't1',
+    },
+    { id: 't3', kind: 'tool', name: 'Grep', input: '{}', result: null, parentId: 't2' },
+    { id: 'a_sub', kind: 'assistant', text: 'Found it', parentId: 't1' },
+    // Missing parent (e.g., truncated history) gets synthesized at this position.
+    {
+      id: 'orphan_child',
+      kind: 'assistant',
+      text: 'Orphan subagent reply',
+      parentId: 'missing_parent',
+    },
+    // Cyclic items must not cause infinite recursion.
+    { id: 'cyc1', kind: 'tool', name: 'A', input: '{}', result: null, parentId: 'cyc2' },
+    { id: 'cyc2', kind: 'tool', name: 'B', input: '{}', result: null, parentId: 'cyc1' },
+  ];
+
+  const tree = buildChatTree(items, { t1: 'Still thinking...', live_only: 'Fresh subagent' });
+  assert.deepEqual(
+    tree.map((n) => n.item.id),
+    ['u1', 't1', 'missing_parent', 'cyc2', 'live_only'],
+  );
+
+  const t1Node = tree[1];
+  assert.equal(t1Node.tail, 'Still thinking...');
+  assert.deepEqual(
+    t1Node.children.map((n) => n.item.id),
+    ['t2', 'a_sub'],
+  );
+  assert.deepEqual(
+    t1Node.children[0].children.map((n) => n.item.id),
+    ['t3'],
+  );
+
+  const synth = tree[2];
+  assert.equal(synth.item.kind, 'subagent');
+  assert.equal(synth.children[0].item.id, 'orphan_child');
+
+  const cyc2Node = tree[3];
+  assert.equal(cyc2Node.children[0].item.id, 'cyc1');
+
+  const liveOnly = tree[4];
+  assert.equal(liveOnly.item.kind, 'subagent');
+  assert.equal(liveOnly.item.status, 'running');
+  assert.equal(liveOnly.tail, 'Fresh subagent');
 });

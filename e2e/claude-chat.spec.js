@@ -1541,3 +1541,297 @@ test('chat supports selecting non-default ACP agent for new chats, badges, and o
   await expect(page.getByTestId('chat-title')).toHaveText('OpenCode chat');
   await expect(page.getByTestId('chat-message-a1')).toContainText(ANSWER.text);
 });
+
+test('interactive permission prompts render pending requests, submit decisions, and clear on resolution or 409', async ({
+  page,
+  dashboard,
+}) => {
+  await page.goto(`/#/chat?session=${SESSION}`);
+  const perm1 = {
+    requestId: 'perm-1',
+    status: 'pending',
+    toolCall: {
+      toolCallId: 'toolu_p1',
+      name: 'Bash',
+      title: 'Run unit tests',
+      kind: 'execute',
+      input: '{\n  "command": "npm test"\n}',
+      truncated: false,
+      locations: [{ path: 'package.json' }],
+    },
+    options: [
+      { optionId: 'allow-1', kind: 'allow_once', name: 'Allow once' },
+      { optionId: 'reject-1', kind: 'reject_once', name: 'Reject once' },
+    ],
+    createdAt: '2026-12-07T00:00:00.000Z',
+  };
+  await chatSay(
+    page,
+    SESSION,
+    'hello',
+    hello({
+      state: 'working',
+      live: true,
+      items: [USER],
+      pendingPermissions: [perm1],
+    }),
+  );
+
+  const card1 = page.getByTestId('chat-permission-perm-1');
+  await expect(card1).toBeVisible();
+  await expect(card1).toContainText('Run unit tests');
+  await expect(card1).toContainText('Bash');
+  await expect(card1).toContainText('execute');
+  await expect(card1).toContainText('package.json');
+  await expect(card1).toContainText('npm test');
+  await expect(page.getByTestId('chat-disabled-reason')).toHaveText(
+    'Waiting for your permission decision…',
+  );
+
+  // Concurrent permission prompt arrives live over SSE.
+  const perm2 = {
+    requestId: 'perm-2',
+    status: 'pending',
+    toolCall: {
+      toolCallId: 'toolu_p2',
+      name: 'Write',
+      title: 'Write config',
+      kind: 'edit',
+      input: '{}',
+      truncated: false,
+      locations: [],
+    },
+    options: [{ optionId: 'allow-2', kind: 'allow_once', name: 'Allow once' }],
+    createdAt: '2026-12-07T00:00:01.000Z',
+  };
+  await chatSay(page, SESSION, 'permission', perm2);
+  await expect(page.getByTestId('chat-permission-perm-2')).toBeVisible();
+
+  // Submit decision for perm-1 and verify request payload + SSE resolution clears it.
+  await page.getByTestId('chat-permission-perm-1-option-allow-1').click();
+  await expect.poll(() => callsTo(dashboard, '/api/claude/chat/permission')).toHaveLength(1);
+  expect(callsTo(dashboard, '/api/claude/chat/permission')[0].body).toEqual({
+    session: SESSION,
+    requestId: 'perm-1',
+    optionId: 'allow-1',
+  });
+  await chatSay(page, SESSION, 'permission', {
+    requestId: 'perm-1',
+    status: 'resolved',
+    optionId: 'allow-1',
+  });
+  await expect(card1).toHaveCount(0);
+  await expect(page.getByTestId('chat-permission-perm-2')).toBeVisible();
+
+  // If the server returns 409 permission_not_found, the stale card clears cleanly.
+  dashboard.data.claude.permissionResponse = {
+    status: 409,
+    json: {
+      code: 'CLAUDE_REFUSED',
+      error: 'Permission not found',
+      errors: ['permission_not_found'],
+    },
+  };
+  await page.getByTestId('chat-permission-perm-2-cancel').click();
+  await expect.poll(() => callsTo(dashboard, '/api/claude/chat/permission')).toHaveLength(2);
+  expect(callsTo(dashboard, '/api/claude/chat/permission')[1].body).toEqual({
+    session: SESSION,
+    requestId: 'perm-2',
+    outcome: 'cancelled',
+  });
+  await expect(page.getByTestId('chat-permission-perm-2')).toHaveCount(0);
+  await expect(page.getByTestId('chat-disabled-reason')).toHaveText(
+    'Claude is replying. Stop the turn to write again.',
+  );
+
+  // Idle turn clears any remaining pending permissions.
+  const perm3 = { ...perm2, requestId: 'perm-3' };
+  await chatSay(page, SESSION, 'permission', perm3);
+  await expect(page.getByTestId('chat-permission-perm-3')).toBeVisible();
+  await chatSay(page, SESSION, 'state', { state: 'idle', turn: turn() });
+  await expect(page.getByTestId('chat-permission-perm-3')).toHaveCount(0);
+});
+
+test('slash-command autocomplete filters, supports keyboard and click selection, and submits arguments cleanly', async ({
+  page,
+  dashboard,
+}) => {
+  await page.goto(`/#/chat?session=${SESSION}`);
+  await chatSay(
+    page,
+    SESSION,
+    'hello',
+    hello({
+      items: [USER],
+      commands: [
+        { name: 'plan', description: 'Draft a plan' },
+        { name: 'review', description: 'Review changes', inputHint: '<target>' },
+      ],
+    }),
+  );
+
+  // Commands update event replaces the list.
+  await chatSay(page, SESSION, 'commands', {
+    commands: [
+      { name: 'commit', description: 'Create a commit' },
+      { name: 'review', description: 'Review changes', inputHint: '<target>' },
+      { name: 'test-review', description: 'Review test coverage' },
+    ],
+  });
+
+  await composer(page).focus();
+  await composer(page).fill('/');
+  const menu = page.getByTestId('chat-slash-menu');
+  await expect(menu).toBeVisible();
+  await expect(composer(page)).toHaveAttribute('aria-autocomplete', 'list');
+  await expect(composer(page)).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.getByTestId('chat-slash-option-review')).toContainText('<target>');
+
+  // Filtering & keyboard navigation: /rev -> matches review (startsWith) then test-review (includes).
+  await composer(page).fill('/rev');
+  await expect(menu.getByRole('option')).toHaveCount(2);
+  await expect(page.getByTestId('chat-slash-option-review')).toHaveAttribute(
+    'aria-selected',
+    'true',
+  );
+  await composer(page).press('ArrowDown');
+  await expect(page.getByTestId('chat-slash-option-test-review')).toHaveAttribute(
+    'aria-selected',
+    'true',
+  );
+  await composer(page).press('ArrowUp');
+  await expect(page.getByTestId('chat-slash-option-review')).toHaveAttribute(
+    'aria-selected',
+    'true',
+  );
+
+  // Escape dismisses without losing focus or clearing input; typing again re-opens.
+  await composer(page).press('Escape');
+  await expect(menu).toHaveCount(0);
+  await expect(composer(page)).not.toHaveAttribute('aria-expanded');
+  await composer(page).press('Backspace');
+  await expect(menu).toBeVisible();
+
+  // Click selection fills `/review `, closes menu, keeps focus, and allows typing arguments + Enter submit.
+  await page.getByTestId('chat-slash-option-review').click();
+  await expect(menu).toHaveCount(0);
+  await expect(composer(page)).toHaveValue('/review ');
+  await expect(composer(page)).toBeFocused();
+  await composer(page).pressSequentially('TAP-42');
+  await composer(page).press('Enter');
+
+  await expect.poll(() => callsTo(dashboard, '/api/claude/chat/send')).toHaveLength(1);
+  expect(callsTo(dashboard, '/api/claude/chat/send')[0].body).toEqual({
+    message: '/review TAP-42',
+    session: SESSION,
+  });
+
+  // Keyboard Tab/Enter selection works too, and 390px viewport keeps composer clear of the bot bar.
+  await page.setViewportSize({ width: 390, height: 800 });
+  await composer(page).fill('/com');
+  await expect(menu).toBeVisible();
+  await composer(page).press('Tab');
+  await expect(composer(page)).toHaveValue('/commit ');
+  await expect(menu).toHaveCount(0);
+  await composer(page).press('Enter');
+  await expect.poll(() => callsTo(dashboard, '/api/claude/chat/send')).toHaveLength(2);
+  expect(callsTo(dashboard, '/api/claude/chat/send')[1].body).toEqual({
+    message: '/commit',
+    session: SESSION,
+  });
+});
+
+test('inline collapsible subagent tree renders nested live items, toggles collapse state, and restores on reload', async ({
+  page,
+}) => {
+  const parentTool = {
+    id: 'toolu_agent_1',
+    kind: 'tool',
+    name: 'Agent',
+    title: 'Explore codebase',
+    input: '{"prompt":"Find auth middleware"}',
+    result: null,
+    truncated: false,
+  };
+  const childTool = {
+    id: 'toolu_read_1',
+    kind: 'tool',
+    name: 'Read',
+    input: '{"file_path":"src/auth.js"}',
+    result: { text: 'export function verify() {}', isError: false },
+    truncated: false,
+    parentId: 'toolu_agent_1',
+  };
+  const grandchildTool = {
+    id: 'toolu_grep_1',
+    kind: 'tool',
+    name: 'Grep',
+    input: '{"pattern":"verify"}',
+    result: null,
+    truncated: false,
+    parentId: 'toolu_read_1',
+  };
+  const childAssistant = {
+    id: 'sub_a1',
+    kind: 'assistant',
+    text: 'Found `verify()` in `src/auth.js`.',
+    parentId: 'toolu_agent_1',
+  };
+
+  await page.goto(`/#/chat?session=${SESSION}`);
+  await chatSay(
+    page,
+    SESSION,
+    'hello',
+    hello({ state: 'working', live: true, items: [USER, parentTool] }),
+  );
+  await chatSay(page, SESSION, 'item', { item: childTool });
+  await chatSay(page, SESSION, 'item', { item: grandchildTool });
+  await chatSay(page, SESSION, 'delta', { text: 'Checking callers…', parentId: 'toolu_agent_1' });
+
+  const treeNode = page.getByTestId('chat-tree-node-toolu_agent_1');
+  const subTree = page.getByTestId('chat-subagent-tree-toolu_agent_1');
+  await expect(treeNode).toBeVisible();
+  await expect(subTree).toHaveJSProperty('open', true);
+  await expect(subTree.getByTestId('chat-tool-toolu_read_1')).toBeVisible();
+  await expect(subTree.getByTestId('chat-subagent-tree-toolu_read_1')).toHaveJSProperty(
+    'open',
+    true,
+  );
+  await expect(subTree.getByTestId('chat-tool-toolu_grep_1')).toBeVisible();
+  await expect(subTree.getByTestId('chat-tail-toolu_agent_1')).toHaveText('Checking callers…');
+
+  // User collapses the subagent tree; subsequent SSE updates preserve collapsed state.
+  await subTree.locator('> summary').click();
+  await expect(subTree).toHaveJSProperty('open', false);
+
+  await chatSay(page, SESSION, 'item', { item: childAssistant });
+  await expect(subTree).toHaveJSProperty('open', false);
+
+  // Expanding again reveals the finalized nested assistant item and removes the subagent tail.
+  await subTree.locator('> summary').click();
+  await expect(subTree).toHaveJSProperty('open', true);
+  await expect(subTree.getByTestId('chat-tail-toolu_agent_1')).toHaveCount(0);
+  await expect(subTree.getByTestId('chat-message-sub_a1')).toContainText('src/auth.js');
+
+  // Reloading session history restores the exact collapsible tree expanded by default.
+  await page.reload();
+  await chatSay(
+    page,
+    SESSION,
+    'hello',
+    hello({
+      state: 'idle',
+      items: [
+        USER,
+        { ...parentTool, result: { text: 'Done', isError: false } },
+        childTool,
+        grandchildTool,
+        childAssistant,
+      ],
+    }),
+  );
+  const reloadedTree = page.getByTestId('chat-subagent-tree-toolu_agent_1');
+  await expect(reloadedTree).toHaveJSProperty('open', true);
+  await expect(reloadedTree.getByTestId('chat-message-sub_a1')).toContainText('src/auth.js');
+});

@@ -58,8 +58,113 @@ const TITLE_LENGTH = 60;
 const STOP_GRACE_MS = 5_000;
 // How many finished turns are remembered for `hello`.
 const MAX_FINISHED_TURNS = 100;
+const MAX_COMMAND_SESSIONS = 100;
+const MAX_COMMANDS_PER_SESSION = 200;
 const MAX_TOOL_TEXT = 8192;
+const MAX_SUBAGENT_TEXT = 64 * 1024;
+const MAX_SUBAGENT_HISTORY_BYTES = 2 * 1024 * 1024;
+const MAX_SUBAGENT_FILES = 64;
 const OUTCOMES = ['completed', 'stopped', 'failed'];
+const SUBAGENT_STATUSES = new Set(['running', 'completed', 'failed', 'cancelled', 'disconnected']);
+
+function boundCommands(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const cmd of raw) {
+    if (!cmd || typeof cmd.name !== 'string' || !cmd.name || /\s/.test(cmd.name)) continue;
+    const name = cmd.name.slice(0, 128);
+    if (seen.has(name)) continue;
+    seen.add(name);
+    const entry = {
+      name,
+      description: typeof cmd.description === 'string' ? cmd.description.slice(0, 512) : '',
+    };
+    if (typeof cmd.inputHint === 'string' && cmd.inputHint) {
+      entry.inputHint = cmd.inputHint.slice(0, 256);
+    }
+    out.push(entry);
+    if (out.length >= MAX_COMMANDS_PER_SESSION) break;
+  }
+  return out;
+}
+
+function extractParentId(update, updateSessionId, rootSessionId) {
+  const metaParent =
+    update?._meta?.claudeCode?.parentToolUseId ??
+    update?.parentToolUseId ??
+    update?.parent_tool_use_id;
+  if (typeof metaParent === 'string' && metaParent) return metaParent;
+  if (
+    typeof updateSessionId === 'string' &&
+    updateSessionId &&
+    rootSessionId &&
+    updateSessionId !== rootSessionId
+  ) {
+    return updateSessionId;
+  }
+  return null;
+}
+
+function normalizeSubagentStatus(status, fallback = 'running') {
+  if (typeof status !== 'string') return fallback;
+  const lowered = status.toLowerCase();
+  if (lowered === 'done') return 'completed';
+  if (lowered === 'error') return 'failed';
+  return SUBAGENT_STATUSES.has(lowered) ? lowered : fallback;
+}
+
+function normalizePermissionToolCall(toolCall) {
+  if (!toolCall || typeof toolCall !== 'object' || Array.isArray(toolCall)) return null;
+  const raw = toolCall.rawInput ?? toolCall.input;
+  let input = '';
+  let truncated = false;
+  if (raw !== undefined) {
+    const rawStr = typeof raw === 'string' ? raw : JSON.stringify(raw, null, 2);
+    const cut = cutToolText(rawStr);
+    input = cut.text;
+    truncated = cut.cut;
+  }
+  const locations = Array.isArray(toolCall.locations)
+    ? toolCall.locations
+        .filter((loc) => loc && typeof loc.path === 'string' && loc.path)
+        .slice(0, 20)
+        .map((loc) => ({ path: loc.path }))
+    : [];
+  const parentId =
+    toolCall._meta?.claudeCode?.parentToolUseId ??
+    toolCall.parentToolUseId ??
+    toolCall.parent_tool_use_id ??
+    null;
+  const name =
+    toolCall._meta?.claudeCode?.toolName ??
+    toolCall.toolName ??
+    toolCall.name ??
+    toolCall.title ??
+    toolCall.kind ??
+    'tool';
+  return {
+    toolCallId: typeof toolCall.toolCallId === 'string' ? toolCall.toolCallId : null,
+    name: String(name),
+    title: typeof toolCall.title === 'string' ? toolCall.title : String(name),
+    kind: typeof toolCall.kind === 'string' ? toolCall.kind : null,
+    input,
+    truncated,
+    locations,
+    parentId: typeof parentId === 'string' && parentId ? parentId : null,
+  };
+}
+
+function normalizePermissionOptions(options) {
+  if (!Array.isArray(options)) return [];
+  return options
+    .filter((o) => o && typeof o.optionId === 'string' && o.optionId)
+    .map((o) => ({
+      optionId: o.optionId,
+      kind: typeof o.kind === 'string' ? o.kind : 'allow_once',
+      name: String(o.name ?? o.label ?? o.optionId),
+    }));
+}
 
 const requireMessage = (message) => {
   if (typeof message !== 'string' || !message.trim() || message.length > MAX_MESSAGE_LENGTH)
@@ -133,9 +238,20 @@ export function createClaudeChat({
   const starting = new Set();
   const streams = new Set();
   const finished = new Map();
+  const sessionCommands = new Map();
   const acpEnabled = Boolean(acpClient || acpWorkflow || acpDialog);
 
   const iso = () => new Date(now()).toISOString();
+
+  function setSessionCommands(sessionId, commands) {
+    if (!sessionId) return;
+    const bounded = boundCommands(commands);
+    sessionCommands.delete(sessionId);
+    sessionCommands.set(sessionId, bounded);
+    if (sessionCommands.size > MAX_COMMAND_SESSIONS) {
+      sessionCommands.delete(sessionCommands.keys().next().value);
+    }
+  }
 
   // ---- the standalone store ----
 
@@ -204,13 +320,14 @@ export function createClaudeChat({
       return {
         items: over ? rawItems.slice(-MAX_TURN_ITEMS) : rawItems,
         truncated: Boolean(parsed?.truncated || over),
+        commands: boundCommands(parsed?.commands),
       };
     } catch {
       return null;
     }
   }
 
-  function saveAcpHistory(id, items, truncated = false) {
+  function saveAcpHistory(id, items, truncated = false, commands = []) {
     try {
       const over = items.length > MAX_TURN_ITEMS;
       writeFileAtomic(
@@ -218,6 +335,7 @@ export function createClaudeChat({
         `${JSON.stringify({
           items: over ? items.slice(-MAX_TURN_ITEMS) : items,
           truncated: Boolean(truncated || over),
+          commands: boundCommands(commands),
         })}\n`,
         fs,
       );
@@ -350,9 +468,111 @@ export function createClaudeChat({
     }
   };
 
+  function snapshotSubagentMtimes(file) {
+    if (!file) return null;
+    const subagentsDir = path.join(path.dirname(file), path.basename(file, '.jsonl'), 'subagents');
+    let names;
+    try {
+      names = fs
+        .readdirSync(subagentsDir)
+        .filter((name) => name.startsWith('agent-') && name.endsWith('.jsonl'));
+    } catch {
+      return null;
+    }
+    const mtimes = new Map();
+    for (const name of names) {
+      try {
+        mtimes.set(name, fs.statSync(path.join(subagentsDir, name)).mtimeMs);
+      } catch {}
+    }
+    return mtimes;
+  }
+
+  function readSubagentTranscripts(file, end, liveTurn) {
+    const subagentsDir = path.join(path.dirname(file), path.basename(file, '.jsonl'), 'subagents');
+    let names;
+    try {
+      names = fs
+        .readdirSync(subagentsDir)
+        .filter((name) => name.startsWith('agent-') && name.endsWith('.jsonl'));
+    } catch {
+      return { subagents: [], truncated: false };
+    }
+    if (names.length === 0) return { subagents: [], truncated: false };
+
+    const entries = [];
+    for (const name of names) {
+      const jsonlPath = path.join(subagentsDir, name);
+      try {
+        const stat = fs.statSync(jsonlPath);
+        entries.push({ name, jsonlPath, stat });
+      } catch {}
+    }
+    entries.sort((a, b) => a.stat.mtimeMs - b.stat.mtimeMs || a.name.localeCompare(b.name));
+    let truncated = false;
+    if (entries.length > MAX_SUBAGENT_FILES) {
+      entries.splice(0, entries.length - MAX_SUBAGENT_FILES);
+      truncated = true;
+    }
+
+    const guardActive = end !== undefined || liveTurn !== null;
+    let remainingBudget = MAX_SUBAGENT_HISTORY_BYTES;
+    const subagents = [];
+    for (const { name, jsonlPath, stat } of entries) {
+      const metaPath = path.join(subagentsDir, `${name.slice(0, -'.jsonl'.length)}.meta.json`);
+      let meta;
+      try {
+        meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      } catch {
+        continue;
+      }
+      const parentToolUseId =
+        typeof meta?.toolUseId === 'string' && meta.toolUseId ? meta.toolUseId : null;
+      if (!parentToolUseId) continue;
+
+      if (guardActive && liveTurn) {
+        const seenInLiveTurn =
+          liveTurn.tools?.has?.(parentToolUseId) || liveTurn.result?.tools?.has?.(parentToolUseId);
+        let writtenAfterStart = false;
+        if (liveTurn.priorSubagentMtimes instanceof Map) {
+          const priorMtime = liveTurn.priorSubagentMtimes.get(name);
+          writtenAfterStart = priorMtime === undefined || stat.mtimeMs > priorMtime;
+        } else if (Number.isFinite(liveTurn.startedAt)) {
+          writtenAfterStart = stat.mtimeMs > liveTurn.startedAt;
+        }
+        if (seenInLiveTurn || writtenAfterStart) continue;
+      }
+
+      if (remainingBudget <= 0) {
+        truncated = true;
+        break;
+      }
+      const readBytes = Math.min(stat.size, remainingBudget);
+      const subStart = Math.max(0, stat.size - readBytes);
+      let subFd;
+      try {
+        subFd = fs.openSync(jsonlPath, 'r');
+        const subBuf = Buffer.alloc(readBytes);
+        fs.readSync(subFd, subBuf, 0, readBytes, subStart);
+        let subText = subBuf.toString('utf8');
+        if (subStart > 0) {
+          const nl = subText.indexOf('\n');
+          subText = nl === -1 ? '' : subText.slice(nl + 1);
+          truncated = true;
+        }
+        remainingBudget -= readBytes;
+        subagents.push({ parentToolUseId, text: subText });
+      } catch {
+      } finally {
+        if (subFd !== undefined) fs.closeSync(subFd);
+      }
+    }
+    return { subagents, truncated };
+  }
+
   // The items of the transcript up to `end` bytes (all of it when not given), reading at most the last
-  // 4 MiB of that.
-  function readHistory(file, end) {
+  // 4 MiB of that, plus any `<sessionId>/subagents/agent-*.jsonl` files under a 2 MiB budget.
+  function readHistory(file, end, liveTurn = null) {
     if (!file) return { items: [], truncated: false };
     let fd;
     try {
@@ -364,8 +584,15 @@ export function createClaudeChat({
       let text = buffer.toString('utf8');
       // The read may begin inside a line: that line is dropped.
       if (start > 0) text = text.slice(text.indexOf('\n') + 1);
-      const history = harness.chat.historyItems(text);
-      return { items: history.items, truncated: history.truncated || start > 0 };
+      const sub = readSubagentTranscripts(file, end, liveTurn);
+      const history =
+        sub.subagents.length > 0
+          ? harness.chat.historyItems(text, sub.subagents)
+          : harness.chat.historyItems(text);
+      return {
+        items: history.items,
+        truncated: history.truncated || start > 0 || sub.truncated,
+      };
     } catch {
       return { items: [], truncated: false };
     } finally {
@@ -386,6 +613,9 @@ export function createClaudeChat({
 
   if (typeof acpWorkflow?.subscribe === 'function') {
     acpWorkflow.subscribe((sessionId, event, payload) => {
+      if (event === 'commands' && Array.isArray(payload?.commands)) {
+        setSessionCommands(sessionId, payload.commands);
+      }
       if (event === 'state' && payload?.state === 'idle' && payload.turn) {
         finished.delete(sessionId);
         finished.set(sessionId, payload.turn);
@@ -418,7 +648,11 @@ export function createClaudeChat({
           if (liveRun && !liveRun.isResume) {
             history = { items: [], truncated: false };
           } else {
-            history = readHistory(await claudeSessions.transcriptFile(session), turn?.historyEnd);
+            history = readHistory(
+              await claudeSessions.transcriptFile(session),
+              turn?.historyEnd,
+              turn ?? null,
+            );
             if (!turn && !liveRun && history.items.length === 0) {
               history = acpWorkflow?.getRunHistory?.(session) ?? history;
             }
@@ -441,6 +675,22 @@ export function createClaudeChat({
           : isSessionId(resumeId);
         const goTo = canResumeCli ? resumeGoTo(harness.commands, resumeId) : null;
         const merged = mergeItems(history.items, active?.items ?? []);
+        const commands = boundCommands(
+          active?.commands ??
+            sessionCommands.get(session) ??
+            acpHistory?.commands ??
+            history?.commands ??
+            [],
+        );
+        const pendingPermissions = turn?.pendingPermissions
+          ? [...turn.pendingPermissions.values()].map((p) => ({
+              requestId: p.requestId,
+              status: 'pending',
+              toolCall: p.toolCall,
+              options: p.options,
+              createdAt: p.createdAt,
+            }))
+          : [];
         const hello = {
           session,
           kind: target.kind,
@@ -451,12 +701,24 @@ export function createClaudeChat({
           items: merged.items,
           truncated: history.truncated || Boolean(active?.truncated) || merged.truncated,
           turn: finished.get(session) ?? null,
+          commands,
+          pendingPermissions,
           ...(goTo && { goTo }),
           ...(acpInfo && { acp: acpInfo }),
         };
         if (sink.send('hello', hello) === false) stream.congested = true;
         if (active?.pendingText && !stream.congested) {
           if (sink.send('delta', { text: active.pendingText }) === false) stream.congested = true;
+        }
+        if (active?.pendingSubagentText && !stream.congested) {
+          const subEntries =
+            active.pendingSubagentText instanceof Map
+              ? [...active.pendingSubagentText.entries()]
+              : Object.entries(active.pendingSubagentText);
+          for (const [parentId, text] of subEntries) {
+            if (!text || stream.congested) continue;
+            if (sink.send('delta', { text, parentId }) === false) stream.congested = true;
+          }
         }
         break;
       }
@@ -554,7 +816,16 @@ export function createClaudeChat({
   }
 
   // Starts the process of a turn and sends the message. Throws `spawn_failed` when it cannot start.
-  function startTurn({ session, turnProcess, cwd, target, record, release, historyEnd }) {
+  function startTurn({
+    session,
+    turnProcess,
+    cwd,
+    target,
+    record,
+    release,
+    historyEnd,
+    priorSubagentMtimes = null,
+  }) {
     let child;
     try {
       child = spawn(turnProcess.command, turnProcess.args, {
@@ -577,6 +848,8 @@ export function createClaudeChat({
       record,
       release,
       historyEnd,
+      priorSubagentMtimes,
+      startedAt: now(),
       input: child.stdin,
       items: [],
       truncated: false,
@@ -651,10 +924,43 @@ export function createClaudeChat({
     broadcast(turn.session, 'item', { item });
   }
 
+  function flushSubagentText(turn, parentId) {
+    if (!parentId || !turn.pendingSubagentText) return;
+    const text = turn.pendingSubagentText.get(parentId);
+    if (!text) return;
+    turn.pendingSubagentText.delete(parentId);
+    const item = { id: randomUUID(), kind: 'assistant', text, parentId };
+    remember(turn, item);
+    if (turn.session) broadcast(turn.session, 'item', { item });
+  }
+
+  function flushAllSubagentText(turn) {
+    if (!turn.pendingSubagentText) return;
+    for (const parentId of [...turn.pendingSubagentText.keys()]) {
+      flushSubagentText(turn, parentId);
+    }
+  }
+
+  function cancelPendingPermissions(turn) {
+    if (!turn?.pendingPermissions?.size) return;
+    for (const [requestId, pending] of [...turn.pendingPermissions.entries()]) {
+      turn.pendingPermissions.delete(requestId);
+      pending.cleanupAbort?.();
+      try {
+        pending.resolve({ outcome: { outcome: 'cancelled' } });
+      } catch {}
+      if (turn.session) {
+        broadcast(turn.session, 'permission', { requestId, status: 'cancelled' });
+      }
+    }
+  }
+
   function endAcpTurn(turn, { outcome, reason = null, error = null }) {
     if (turn.ended) return;
     turn.ended = true;
     flushAssistantText(turn);
+    flushAllSubagentText(turn);
+    cancelPendingPermissions(turn);
     const finalOutcome = turn.stopped ? 'stopped' : outcome;
     const summary = {
       outcome: finalOutcome,
@@ -672,10 +978,12 @@ export function createClaudeChat({
     }
     const prior = readAcpHistory(turn.session);
     const merged = mergeItems(prior?.items ?? [], turn.items);
+    const commands = turn.commandsReceived ? turn.commands : (prior?.commands ?? []);
     saveAcpHistory(
       turn.session,
       merged.items,
       Boolean(prior?.truncated || turn.truncated || merged.truncated),
+      commands,
     );
     turns.delete(turn.session);
     finished.delete(turn.session);
@@ -734,6 +1042,10 @@ export function createClaudeChat({
       const resumeSessionId = resumingExisting
         ? (record?.acpSessionId ?? target?.acpSessionId ?? session)
         : undefined;
+      const priorHistory = resumingExisting ? readAcpHistory(session) : null;
+      const initialCommands = boundCommands(
+        priorHistory?.commands ?? (resumingExisting ? sessionCommands.get(session) : null) ?? [],
+      );
 
       const turn = {
         session: session ?? null,
@@ -756,13 +1068,19 @@ export function createClaudeChat({
         items: [],
         truncated: false,
         pendingText: '',
+        pendingSubagentText: new Map(),
+        pendingPermissions: new Map(),
+        commands: initialCommands,
+        commandsReceived: false,
         tools: new Map(),
+        subagents: new Map(),
         denials: [],
         stopped: false,
         ended: false,
         cancel: null,
       };
 
+      let registeredSession = null;
       let started;
       try {
         started = await acpClient.start({
@@ -771,23 +1089,116 @@ export function createClaudeChat({
           cwd,
           prompt: message,
           sessionId: resumeSessionId,
-          permissionMode: 'deny',
+          permissionMode: 'interactive',
+          onPermissionRequest: ({ toolCall, options, signal }) => {
+            if (turn.ended || signal?.aborted) {
+              return Promise.resolve({ outcome: { outcome: 'cancelled' } });
+            }
+            const requestId = randomUUID();
+            const normToolCall = normalizePermissionToolCall(toolCall);
+            const normOptions = normalizePermissionOptions(options);
+            const createdAt = iso();
+            return new Promise((resolve) => {
+              let onAbort = null;
+              const cleanupAbort = () => {
+                if (onAbort && signal) {
+                  signal.removeEventListener('abort', onAbort);
+                  onAbort = null;
+                }
+              };
+              const pending = {
+                requestId,
+                session: turn.session,
+                toolCall: normToolCall,
+                options: normOptions,
+                createdAt,
+                cleanupAbort,
+                resolve,
+              };
+              turn.pendingPermissions.set(requestId, pending);
+              onAbort = () => {
+                onAbort = null;
+                if (!turn.pendingPermissions.has(requestId)) return;
+                turn.pendingPermissions.delete(requestId);
+                if (turn.session) {
+                  broadcast(turn.session, 'permission', { requestId, status: 'cancelled' });
+                }
+                resolve({ outcome: { outcome: 'cancelled' } });
+              };
+              signal?.addEventListener('abort', onAbort, { once: true });
+              if (turn.session) {
+                broadcast(turn.session, 'permission', {
+                  requestId,
+                  status: 'pending',
+                  toolCall: normToolCall,
+                  options: normOptions,
+                  createdAt,
+                });
+              }
+            });
+          },
           onSession: (liveId) => {
-            turn.session = session ?? liveId;
+            const boundId = session ?? liveId;
+            turn.session = boundId;
+            registeredSession = boundId;
+            turns.set(boundId, turn);
+            if (turn.commandsReceived) {
+              setSessionCommands(boundId, turn.commands);
+            }
+          },
+          onCommands: (commands) => {
+            if (turn.ended || !Array.isArray(commands)) return;
+            const bounded = boundCommands(commands);
+            turn.commands = bounded;
+            turn.commandsReceived = true;
+            if (turn.session) {
+              setSessionCommands(turn.session, bounded);
+              broadcast(turn.session, 'commands', { commands: bounded });
+              if (turn.record) {
+                const prior = readAcpHistory(turn.session);
+                saveAcpHistory(
+                  turn.session,
+                  prior?.items ?? [],
+                  Boolean(prior?.truncated),
+                  bounded,
+                );
+              }
+            }
           },
           onText: (chunk) => {
             if (turn.ended) return;
             turn.pendingText += chunk;
             if (turn.session) broadcast(turn.session, 'delta', { text: chunk });
           },
-          onUpdate: (update) => {
+          onUpdate: (update, updateSessionId) => {
             if (turn.ended || !update || typeof update !== 'object') return;
+            const parentId = extractParentId(update, updateSessionId, turn.session);
+
+            if (
+              parentId &&
+              update.sessionUpdate === 'agent_message_chunk' &&
+              update?.content?.type === 'text' &&
+              typeof update.content.text === 'string' &&
+              update.content.text
+            ) {
+              const prev = turn.pendingSubagentText.get(parentId) ?? '';
+              const remaining = MAX_SUBAGENT_TEXT - prev.length;
+              if (remaining > 0) {
+                const chunk = update.content.text.slice(0, remaining);
+                turn.pendingSubagentText.set(parentId, prev + chunk);
+                if (turn.session) broadcast(turn.session, 'delta', { text: chunk, parentId });
+              }
+              return;
+            }
+
             if (update.sessionUpdate === 'tool_call' && typeof update.toolCallId === 'string') {
-              flushAssistantText(turn);
+              if (parentId) flushSubagentText(turn, parentId);
+              else flushAssistantText(turn);
               const raw = update.rawInput ?? update.input ?? {};
               const rawStr = typeof raw === 'string' ? raw : JSON.stringify(raw, null, 2);
               const { text, cut } = cutToolText(rawStr);
               const name = String(update.title || update.name || update.kind || 'tool');
+              const toolName = update?._meta?.claudeCode?.toolName ?? update?.name ?? undefined;
               const item = {
                 id: update.toolCallId,
                 kind: 'tool',
@@ -795,32 +1206,156 @@ export function createClaudeChat({
                 input: text,
                 result: null,
                 truncated: cut,
+                ...(typeof toolName === 'string' && toolName ? { toolName } : {}),
+                ...(parentId && { parentId }),
               };
               turn.tools.set(item.id, item);
               remember(turn, item);
               if (turn.session) broadcast(turn.session, 'item', { item });
             } else if (
               update.sessionUpdate === 'tool_call_update' &&
-              typeof update.toolCallId === 'string' &&
-              (update.status === 'completed' || update.status === 'failed')
+              typeof update.toolCallId === 'string'
             ) {
-              const existing = turn.tools.get(update.toolCallId) ?? {
-                id: update.toolCallId,
-                kind: 'tool',
-                name: String(update.title || update.name || 'tool'),
-                input: '{}',
-                result: null,
-                truncated: false,
-              };
-              const { text, cut } = cutToolText(formatToolOutput(update));
+              const existing = turn.tools.get(update.toolCallId);
+              const effectiveParentId = parentId || existing?.parentId || null;
+              if (update.status === 'completed' || update.status === 'failed') {
+                flushSubagentText(turn, update.toolCallId);
+                const base = existing ?? {
+                  id: update.toolCallId,
+                  kind: 'tool',
+                  name: String(update.title || update.name || 'tool'),
+                  input: '{}',
+                  result: null,
+                  truncated: false,
+                };
+                const { text, cut } = cutToolText(formatToolOutput(update));
+                const item = {
+                  ...base,
+                  ...(effectiveParentId && { parentId: effectiveParentId }),
+                  result: { text, isError: update.status === 'failed' },
+                  truncated: base.truncated || cut,
+                };
+                turn.tools.set(item.id, item);
+                remember(turn, item);
+                if (turn.session) broadcast(turn.session, 'item', { item });
+              } else if (existing) {
+                const hasRaw = update.rawInput !== undefined || update.input !== undefined;
+                const nextName =
+                  typeof update.title === 'string' && update.title
+                    ? update.title
+                    : typeof update.name === 'string' && update.name
+                      ? update.name
+                      : null;
+                if (hasRaw || nextName || (effectiveParentId && !existing.parentId)) {
+                  const raw = hasRaw ? (update.rawInput ?? update.input ?? {}) : null;
+                  const rawStr =
+                    raw === null
+                      ? null
+                      : typeof raw === 'string'
+                        ? raw
+                        : JSON.stringify(raw, null, 2);
+                  const cutRes = rawStr === null ? null : cutToolText(rawStr);
+                  const item = {
+                    ...existing,
+                    ...(nextName && { name: nextName }),
+                    ...(cutRes && {
+                      input: cutRes.text,
+                      truncated: existing.truncated || cutRes.cut,
+                    }),
+                    ...(effectiveParentId && { parentId: effectiveParentId }),
+                  };
+                  turn.tools.set(item.id, item);
+                  remember(turn, item);
+                  if (turn.session) broadcast(turn.session, 'item', { item });
+                }
+              }
+            } else if (
+              update.sessionUpdate === 'subagent_spawned' &&
+              typeof update.subagentSessionId === 'string' &&
+              update.subagentSessionId
+            ) {
               const item = {
-                ...existing,
-                result: { text, isError: update.status === 'failed' },
-                truncated: existing.truncated || cut,
+                id: update.subagentSessionId,
+                kind: 'subagent',
+                name: String(update.name || 'Subagent'),
+                task: String(update.task || ''),
+                ...(typeof update.prompt === 'string' && update.prompt
+                  ? { prompt: update.prompt }
+                  : {}),
+                status: 'running',
+                ...(parentId && { parentId }),
               };
-              turn.tools.set(item.id, item);
+              turn.subagents.set(item.id, item);
               remember(turn, item);
               if (turn.session) broadcast(turn.session, 'item', { item });
+            } else if (
+              update.sessionUpdate === 'subagent_state_update' &&
+              typeof update.subagentSessionId === 'string' &&
+              update.subagentSessionId
+            ) {
+              const existing = turn.subagents.get(update.subagentSessionId);
+              if (existing) {
+                const status = normalizeSubagentStatus(
+                  update.state ?? update.status,
+                  existing.status,
+                );
+                if (status !== 'running') flushSubagentText(turn, existing.id);
+                const item = { ...existing, status };
+                turn.subagents.set(item.id, item);
+                remember(turn, item);
+                if (turn.session) broadcast(turn.session, 'item', { item });
+              }
+            } else if (
+              update.sessionUpdate === 'subagent_update' &&
+              typeof (update.sessionId ?? update.subagentSessionId) === 'string'
+            ) {
+              const subId = update.sessionId ?? update.subagentSessionId;
+              if (!subId) return;
+              const existing = turn.subagents.get(subId);
+              const status = normalizeSubagentStatus(
+                update.state ?? update.status,
+                existing?.status ?? 'running',
+              );
+              if (status !== 'running') flushSubagentText(turn, subId);
+              const item = existing
+                ? {
+                    ...existing,
+                    ...(update.name ? { name: String(update.name) } : {}),
+                    ...(update.task ? { task: String(update.task) } : {}),
+                    status,
+                  }
+                : {
+                    id: subId,
+                    kind: 'subagent',
+                    name: String(update.name || 'Subagent'),
+                    task: String(update.task || ''),
+                    status,
+                    ...(parentId && { parentId }),
+                  };
+              turn.subagents.set(item.id, item);
+              remember(turn, item);
+              if (turn.session) broadcast(turn.session, 'item', { item });
+            } else if (update.sessionUpdate === 'session_message') {
+              const msgParentId =
+                (typeof update.sessionId === 'string' && update.sessionId) || parentId || null;
+              const msgText =
+                typeof update.text === 'string'
+                  ? update.text
+                  : typeof update.content?.text === 'string'
+                    ? update.content.text
+                    : typeof update.content === 'string'
+                      ? update.content
+                      : '';
+              if (msgText) {
+                const item = {
+                  id: typeof update.id === 'string' && update.id ? update.id : randomUUID(),
+                  kind: update.role === 'user' ? 'user' : 'assistant',
+                  text: msgText,
+                  ...(msgParentId && { parentId: msgParentId }),
+                };
+                remember(turn, item);
+                if (turn.session) broadcast(turn.session, 'item', { item });
+              }
             }
           },
           onDenial: (toolName) => {
@@ -828,6 +1363,10 @@ export function createClaudeChat({
           },
         });
       } catch (err) {
+        if (registeredSession && turns.get(registeredSession) === turn) {
+          turns.delete(registeredSession);
+        }
+        cancelPendingPermissions(turn);
         if (record) recordOutcome(record, 'failed');
         logClaudeFailure(log, {
           step: 'spawn',
@@ -862,7 +1401,18 @@ export function createClaudeChat({
       const user = { id: randomUUID(), kind: 'user', text: message };
       remember(turn, user);
       turns.set(id, turn);
-      if (record) saveAcpHistory(id, [...(readAcpHistory(id)?.items ?? []), user], false);
+      if (record) {
+        const priorForWrite = readAcpHistory(id);
+        const commandsForWrite = turn.commandsReceived
+          ? turn.commands
+          : (priorForWrite?.commands ?? []);
+        saveAcpHistory(
+          id,
+          [...(priorForWrite?.items ?? []), user],
+          Boolean(priorForWrite?.truncated),
+          commandsForWrite,
+        );
+      }
 
       broadcast(id, 'state', { state: 'working' });
       broadcast(id, 'item', { item: user });
@@ -945,6 +1495,7 @@ export function createClaudeChat({
           record,
           release,
           historyEnd: transcriptSize(file),
+          priorSubagentMtimes: snapshotSubagentMtimes(file),
         });
       } catch (error) {
         if (record) recordOutcome(record, 'failed');
@@ -989,6 +1540,7 @@ export function createClaudeChat({
       turn.stopped = true;
       if (typeof turn.cancel === 'function') {
         turn.cancel('user_cancel');
+        cancelPendingPermissions(turn);
       } else {
         turn.child.kill('SIGINT');
         turn.killTimer = later(STOP_GRACE_MS, () => {
@@ -997,6 +1549,39 @@ export function createClaudeChat({
         });
       }
     }
+    return { ok: true };
+  }
+
+  async function respondPermission({ session, requestId, optionId, outcome } = {}) {
+    if (!acpClient) requireChat();
+    requireSession(session);
+    if (typeof requestId !== 'string' || !requestId) {
+      throw invalid('INVALID_PERMISSION', 'Invalid permission request.');
+    }
+    const hasOption = typeof optionId === 'string' && optionId.length > 0;
+    const isCancelled = outcome === 'cancelled';
+    if ((!hasOption && !isCancelled) || (hasOption && isCancelled)) {
+      throw invalid('INVALID_PERMISSION', 'Invalid permission decision.');
+    }
+    const turn = turns.get(session);
+    if (!turn) throw refused('no_turn');
+    const pending = turn.pendingPermissions?.get(requestId);
+    if (!pending) throw refused('permission_not_found');
+    if (hasOption && !pending.options.some((o) => o.optionId === optionId)) {
+      throw invalid('INVALID_PERMISSION', 'Invalid permission option.');
+    }
+    turn.pendingPermissions.delete(requestId);
+    pending.cleanupAbort?.();
+    pending.resolve(
+      isCancelled
+        ? { outcome: { outcome: 'cancelled' } }
+        : { outcome: { outcome: 'selected', optionId } },
+    );
+    broadcast(session, 'permission', {
+      requestId,
+      status: isCancelled ? 'cancelled' : 'resolved',
+      ...(hasOption ? { optionId } : {}),
+    });
     return { ok: true };
   }
 
@@ -1028,6 +1613,7 @@ export function createClaudeChat({
   function close() {
     for (const turn of turns.values()) {
       timers.clearTimeout(turn.killTimer);
+      cancelPendingPermissions(turn);
       if (typeof turn.cancel === 'function') {
         turn.cancel('shutdown');
       } else {
@@ -1042,5 +1628,5 @@ export function createClaudeChat({
     streams.clear();
   }
 
-  return { list, send, stop, stopSession, open, close, hasAcpSession, isHeld };
+  return { list, send, stop, stopSession, respondPermission, open, close, hasAcpSession, isHeld };
 }

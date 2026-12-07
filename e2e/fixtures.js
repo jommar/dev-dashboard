@@ -140,6 +140,8 @@ export async function installDashboardMocks(context, baseURL, data = dashboardDa
             'tabs',
             'item',
             'delta',
+            'commands',
+            'permission',
             'state',
           ].includes(type)
             ? new MessageEvent(type, { data: JSON.stringify(snapshot) })

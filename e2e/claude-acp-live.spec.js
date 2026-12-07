@@ -176,7 +176,7 @@ test('live built UI + real http-app + real ACP workflow, dialog, BotBar, Session
   page.on('requestfailed', (req) => {
     if (
       reloading &&
-      new URL(req.url()).pathname === '/api/events' &&
+      ['/api/events', '/api/claude/chat/stream'].includes(new URL(req.url()).pathname) &&
       req.failure()?.errorText === 'net::ERR_ABORTED'
     ) {
       return;
@@ -288,6 +288,123 @@ test('live built UI + real http-app + real ACP workflow, dialog, BotBar, Session
     const assistantMsg = page.getByTestId('chat-log').locator('[data-kind="assistant"]');
     await expect(assistantMsg).toContainText('[chat-acp] Hello chat ACP');
     await expect(page.getByTestId('chat-state')).toHaveText('Idle');
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+    expect(failedRequests).toEqual([]);
+  } finally {
+    await live.close();
+  }
+});
+
+test('live built UI + real ACP backend: interactive permissions, slash commands, and inline subagent tree survive turn & reload', async ({
+  page,
+}) => {
+  const live = await startLiveServer();
+  const pageErrors = [];
+  const consoleErrors = [];
+  const failedRequests = [];
+  let reloading = false;
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('requestfailed', (req) => {
+    if (
+      reloading &&
+      ['/api/events', '/api/claude/chat/stream'].includes(new URL(req.url()).pathname) &&
+      req.failure()?.errorText === 'net::ERR_ABORTED'
+    ) {
+      return;
+    }
+    failedRequests.push(`${req.method()} ${req.url()}: ${req.failure()?.errorText || 'failed'}`);
+  });
+
+  try {
+    await page.goto(`${live.baseUrl}/#/chat`);
+    const quotedMock = JSON.stringify(MOCK_AGENT);
+    const chatCmd = [
+      `node ${quotedMock}`,
+      '--stdio',
+      '--agent-name=ux-acp',
+      '--session-id=chat-ux-live-1',
+      '--commands',
+      '--permission',
+      '--permission-tool=EditConfig',
+      '--permission-kind=edit',
+      '--permission-path=config.json',
+      '--subagent',
+    ].join(' ');
+
+    await page.getByTestId('chat-acp-agent').selectOption('custom');
+    await page.getByTestId('chat-acp-command').fill(chatCmd);
+
+    const composer = page.getByLabel('Message');
+    await composer.fill('Inspect and edit config');
+    await page.getByTestId('chat-send').click();
+
+    await expect(page).toHaveURL(/#\/chat\?session=chat-ux-live-1$/);
+
+    // 1. Interactive permission prompt arrives live over SSE and pauses turn until approved.
+    const permCard = page.locator('[data-testid^="chat-permission-"]').first();
+    await expect(permCard).toBeVisible();
+    await expect(permCard).toContainText('EditConfig');
+    await expect(permCard).toContainText('config.json');
+    await expect(page.getByTestId('chat-disabled-reason')).toHaveText(
+      'Waiting for your permission decision…',
+    );
+    await permCard.getByRole('button', { name: 'Allow once' }).click();
+    await expect(page.locator('[data-testid^="chat-permission-"]')).toHaveCount(0);
+
+    // 2. Subagent tree renders nested child tool & subagent text inline, and turn completes with perm=allow-1.
+    await expect(page.getByTestId('chat-state')).toHaveText('Idle');
+    const assistantMsg = page.getByTestId('chat-log').locator('> [data-kind="assistant"]').last();
+    await expect(assistantMsg).toContainText('[ux-acp] Inspect and edit config (perm=allow-1)');
+
+    const subTree = page.getByTestId('chat-subagent-tree-tool-parent-1');
+    await expect(subTree).toBeVisible();
+    await expect(subTree).toHaveJSProperty('open', true);
+    await expect(subTree.getByTestId('chat-tool-tool-child-1')).toBeVisible();
+    await expect(subTree).toContainText('Subagent working...');
+    await expect(page.getByTestId('chat-subagent-tree-child-ses-99')).toContainText(
+      'Child session text',
+    );
+
+    // Toggle collapse/expand state.
+    await subTree.locator('> summary').click();
+    await expect(subTree).toHaveJSProperty('open', false);
+    await subTree.locator('> summary').click();
+    await expect(subTree).toHaveJSProperty('open', true);
+
+    // 3. Reloading restores persisted subagent hierarchy and slash commands.
+    reloading = true;
+    await page.reload();
+    reloading = false;
+    await expect(page.getByTestId('chat-subagent-tree-tool-parent-1')).toHaveJSProperty(
+      'open',
+      true,
+    );
+    await expect(page.getByTestId('chat-tool-tool-child-1')).toBeVisible();
+
+    // 4. Slash-command autocomplete works on the resumed session and submits cleanly.
+    await composer.focus();
+    await composer.fill('/rev');
+    const menu = page.getByTestId('chat-slash-menu');
+    await expect(menu).toBeVisible();
+    await page.getByTestId('chat-slash-option-review').click();
+    await expect(composer).toHaveValue('/review ');
+    await composer.pressSequentially('TAP-42');
+    await composer.press('Enter');
+
+    // Approve the second turn's permission prompt too.
+    const permCard2 = page.locator('[data-testid^="chat-permission-"]').first();
+    await expect(permCard2).toBeVisible();
+    await permCard2.getByRole('button', { name: 'Allow once' }).click();
+
+    await expect(page.getByTestId('chat-state')).toHaveText('Idle');
+    await expect(page.getByTestId('chat-log')).toContainText(
+      '[ux-acp] /review TAP-42 (perm=allow-1)',
+    );
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
