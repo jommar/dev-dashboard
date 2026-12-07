@@ -6,6 +6,14 @@ import { useChatSession } from '../hooks/useChatSession.js';
 import { notifyClaudeTicketsChanged, useClaudeTickets } from '../hooks/useClaudeTickets.js';
 import { useClaudeUsage } from '../hooks/useClaudeUsage.js';
 import { useHarness } from '../lib/harness-context.js';
+import {
+  ACP_PRESETS,
+  acpOverrideOptions,
+  getAcpPreference,
+  labelForAcpAgent,
+  matchAcpPresetByCommand,
+  setAcpPreference,
+} from '../lib/acp-preference.js';
 import { BOT_STATE_WORDS } from '../../ui/bot-bar.js';
 import { chatHref, costLabel } from '../../ui/chat-stream.js';
 import { tokensLabel } from '../../ui/format-tokens.js';
@@ -119,6 +127,7 @@ function ChatList({ chats, session }) {
               <span className="chat-list-title">{chat.title}</span>
               <span className="chat-list-meta">
                 {BOT_STATE_WORDS[chat.state]} · {timeAgo(chat.lastActiveAt)}
+                {chat.acp?.label ? ` · ${chat.acp.label}` : ''}
               </span>
             </a>
           </li>
@@ -132,9 +141,10 @@ function ChatList({ chats, session }) {
 // composer is a form: Enter sends, Shift+Enter is a new line. While a turn runs or the session is
 // working outside the chat it is read-only and says why in words; it stays aria-disabled, not
 // disabled, so the focus the writer had is still there when the turn ends.
-function ChatConversation({ active, session, focusOnMount }) {
+function ChatConversation({ active, session, chats, focusOnMount }) {
   const harness = useHarness();
   const { view, error, send, stop, refresh } = useChatSession({ active, session });
+  const [acpPref, setAcpPref] = useState(() => getAcpPreference());
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -149,6 +159,8 @@ function ChatConversation({ active, session, focusOnMount }) {
   const live = view?.live === true;
   const outside = working && !live;
   const loading = Boolean(session) && !view && !error;
+  const listedChat = session ? chats?.find((chat) => chat.id === session) : null;
+  const activeAcp = view?.acp ?? listedChat?.acp;
   const unavailable = !can(harness, 'chat');
   const blocked = sending || loading || working || unavailable;
   const reason = blockedReason({ unavailable, sending, loading, outside, working }, harness);
@@ -181,7 +193,7 @@ function ChatConversation({ active, session, focusOnMount }) {
     sendingNow.current = true;
     setSending(true);
     setProblem('');
-    const result = await send(message);
+    const result = await send(message, !session ? acpOverrideOptions(acpPref) : undefined);
     sendingNow.current = false;
     setSending(false);
     if (!result.ok) {
@@ -198,7 +210,9 @@ function ChatConversation({ active, session, focusOnMount }) {
   const submit = async (event) => {
     event.preventDefault();
     const message = text.trim();
-    if (message && !blocked && (await deliver(message))) setText('');
+    if (message && !blocked && (session || acpPref.command.trim()) && (await deliver(message))) {
+      setText('');
+    }
   };
   const halt = async () => {
     setStopping(true);
@@ -213,6 +227,68 @@ function ChatConversation({ active, session, focusOnMount }) {
         <h3 className="chat-title" data-testid="chat-title">
           {view?.title ?? (session ? '' : 'New chat')}
         </h3>
+        {!session && (
+          <div className="chat-acp-picker">
+            <select
+              className="chat-acp-select"
+              data-testid="chat-acp-agent"
+              aria-label="ACP agent"
+              value={acpPref.agent}
+              disabled={sending}
+              onChange={(event) => {
+                const nextAgent = event.target.value;
+                const preset = ACP_PRESETS.find((item) => item.id === nextAgent);
+                const nextCommand =
+                  nextAgent === 'custom'
+                    ? acpPref.command
+                    : (preset?.defaultCommand ?? acpPref.command);
+                const next = {
+                  agent: nextAgent,
+                  command: nextCommand,
+                  label: labelForAcpAgent(nextAgent),
+                };
+                setAcpPref(next);
+                setAcpPreference(next);
+              }}
+            >
+              {ACP_PRESETS.map((preset) => (
+                <option key={preset.id} value={preset.id}>
+                  {preset.label}
+                </option>
+              ))}
+              <option value="custom">Custom command</option>
+            </select>
+            <input
+              type="text"
+              className="chat-acp-command"
+              data-testid="chat-acp-command"
+              aria-label="ACP command"
+              value={acpPref.command}
+              disabled={sending}
+              autoComplete="off"
+              data-lpignore="true"
+              data-1p-ignore="true"
+              data-bwignore="true"
+              onChange={(event) => {
+                const nextCommand = event.target.value;
+                const matched = matchAcpPresetByCommand(nextCommand);
+                const nextAgent = matched ? matched.id : 'custom';
+                const next = {
+                  agent: nextAgent,
+                  command: nextCommand,
+                  label: labelForAcpAgent(nextAgent),
+                };
+                setAcpPref(next);
+                setAcpPreference(next);
+              }}
+            />
+          </div>
+        )}
+        {session && (activeAcp?.label || activeAcp?.agent) && (
+          <span className="chat-acp-badge" data-testid="chat-acp-badge">
+            {activeAcp.label || activeAcp.agent}
+          </span>
+        )}
         {view && (
           <span className="chat-state" data-testid="chat-state" data-state={turnPhase(view)}>
             {stateLabel(view)}
@@ -288,7 +364,7 @@ function ChatConversation({ active, session, focusOnMount }) {
               type="submit"
               className="primary"
               data-testid="chat-send"
-              disabled={blocked || !text.trim()}
+              disabled={blocked || !text.trim() || (!session && !acpPref.command.trim())}
             >
               Send
             </Button>
@@ -341,6 +417,7 @@ export function ChatPanel({ active, session }) {
               key={session ?? 'new'}
               active={active}
               session={session}
+              chats={claude.chats}
               focusOnMount={focusOnMount}
             />
           </div>

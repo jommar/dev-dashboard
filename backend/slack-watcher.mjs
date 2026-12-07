@@ -86,6 +86,8 @@ export function createSlackWatcher({
   store,
   settings,
   sessions,
+  acpWorkflow = null,
+  isExternalHeld = () => false,
   now = Date.now,
   timers = { setTimeout, clearTimeout },
   claudeHomeReadable: homeReadable = defaultHarness().homeReadable,
@@ -200,6 +202,33 @@ export function createSlackWatcher({
       (listing ??= Promise.resolve()
         .then(() => sessions.listSessions({ sortByActivity: false }))
         .catch(() => ({ source: 'map', sessions: [] }))
+        .then((base) => {
+          if (!acpWorkflow) return base;
+          const acpEntries = acpWorkflow.entries();
+          if (!acpEntries.length) return base;
+          const attachedIds = attachedSessionIds();
+          const byId = new Map(base.sessions.map((entry) => [entry.sessionId, entry]));
+          for (const entry of acpEntries) {
+            const externallyHeld = isExternalHeld(entry.sessionId);
+            const working = entry.state === 'working' || externallyHeld;
+            byId.set(entry.sessionId, {
+              sessionId: entry.sessionId,
+              state: working ? 'working' : 'finished',
+              name: entry.name,
+              attached: attachedIds.has(entry.sessionId),
+              activity: working
+                ? entry.status === 'idle' && !externallyHeld
+                  ? 'idle'
+                  : 'busy'
+                : null,
+            });
+          }
+          return {
+            ...base,
+            source: 'claude',
+            sessions: [...byId.values()],
+          };
+        })
         .then(rememberListed));
   }
 
@@ -399,6 +428,12 @@ export function createSlackWatcher({
 
   async function resumeSession(sessionId, notice) {
     try {
+      if (isExternalHeld(sessionId)) {
+        return { status: 'waiting', reason: 'live_at_resume' };
+      }
+      if (acpWorkflow?.hasSession(sessionId)) {
+        return await acpWorkflow.resume({ sessionId, notice });
+      }
       return await sessions.resume({ sessionId, notice });
     } catch {
       return { status: 'failed-transient', reason: 'spawn_failed' };
@@ -407,6 +442,9 @@ export function createSlackWatcher({
 
   async function stopSession(sessionId) {
     try {
+      if (acpWorkflow?.hasSession(sessionId)) {
+        return await acpWorkflow.stop({ sessionId });
+      }
       return await sessions.stop({ sessionId });
     } catch {
       return { status: 'failed-transient', reason: 'stop_failed' };

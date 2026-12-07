@@ -53,6 +53,7 @@ const SPAWNING_FILES = [
     'harness/claude-code/sessions.mjs',
     'manager.mjs',
     'claude-chat.mjs',
+    'acp-client.mjs',
     ...adapterFilesThatSpawn(),
   ]),
 ];

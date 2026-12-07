@@ -1523,3 +1523,108 @@ test('no readable text under 12px (shell.css)', () => {
   }
   assert.deepEqual(small, [], 'every font size is 12px or more (var(--fs-xs) is 12px)');
 });
+
+test('ACP metadata is preserved sparsely on ticket and chat bots and surfaced by botsFromAcpSessions', () => {
+  const codex = { agent: 'codex', label: 'Codex', command: 'codex-acp' };
+  const ticketBots = botsFromTickets({
+    'TAP-1': { ...entry('implement-plan', 'working'), acp: { implement: codex } },
+    'TAP-2': entry('investigate-and-plan', 'working'),
+  });
+  assert.deepEqual(ticketBots[0].acp, codex);
+  assert.equal('acp' in ticketBots[1], false);
+
+  const chatBots = bar.botsFromChats(
+    [
+      { ...chat(CHAT_A, 'working', 1000, 'ACP chat'), acp: codex },
+      chat(CHAT_B, 'done', 2 * HOUR, 'Legacy chat'),
+    ],
+    NOW,
+  );
+  assert.deepEqual(chatBots[0].acp, codex);
+  assert.equal('acp' in chatBots[1], false);
+
+  const acpBots = bar.botsFromAcpSessions(
+    [
+      {
+        key: 'TAP-9',
+        sessionId: 'ses_ticket123',
+        agent: 'opencode',
+        label: 'OpenCode',
+        command: 'opencode acp',
+        state: 'working',
+        lastActiveAt: ago(1000),
+      },
+      {
+        key: null,
+        sessionId: 'ses_free456789',
+        agent: 'codex',
+        label: 'Codex',
+        command: 'codex-acp',
+        state: 'done',
+        lastActiveAt: ago(HOUR),
+      },
+      {
+        key: null,
+        sessionId: 'ses_stale999',
+        agent: 'codex',
+        label: 'Codex',
+        command: 'codex-acp',
+        state: 'done',
+        lastActiveAt: ago(25 * HOUR),
+      },
+    ],
+    NOW,
+  );
+  assert.equal(acpBots.length, 2);
+  assert.equal(acpBots[0].key, 'TAP-9:acp');
+  assert.equal(acpBots[0].ticket, 'TAP-9');
+  assert.equal(acpBots[0].phase, 'acp');
+  assert.equal(acpBots[0].ticketless, undefined);
+  assert.deepEqual(acpBots[0].acp, {
+    agent: 'opencode',
+    label: 'OpenCode',
+    command: 'opencode acp',
+  });
+  assert.equal(acpBots[1].key, 'ses_free456789:acp');
+  assert.equal(acpBots[1].ticket, 'acp-ses_free');
+  assert.equal(acpBots[1].ticketless, true);
+
+  const groups = sessionGroups(acpBots, { tickets: {} });
+  assert.equal(groups[0].rows[0].acp.label, 'OpenCode');
+  assert.equal(groups[0].rows[0].lastActiveAt, ago(1000));
+  assert.equal(groups[1].rows[0].ticketless, true);
+  assert.equal(groups[1].rows[0].lastActiveAt, ago(HOUR));
+
+  const numericBots = bar.botsFromAcpSessions(
+    [
+      {
+        key: 'TAP-10',
+        sessionId: 'ses_epoch_live',
+        agent: 'claude',
+        label: 'Claude Code',
+        command: 'claude-agent-acp',
+        state: 'working',
+        lastActiveAt: NOW - 2000,
+      },
+      {
+        key: null,
+        sessionId: 'ses_epoch_stale',
+        agent: 'codex',
+        label: 'Codex',
+        command: 'codex-acp',
+        state: 'done',
+        lastActiveAt: NOW - 25 * HOUR,
+      },
+    ],
+    NOW,
+  );
+  assert.equal(numericBots.length, 1);
+  assert.equal(numericBots[0].lastActiveAt, ago(2000));
+  const numericGroups = sessionGroups(numericBots, { tickets: {} });
+  assert.equal(numericGroups[0].rows[0].lastActiveAt, ago(2000));
+  assert.equal(
+    sessionGroups([{ ...numericBots[0], lastActiveAt: NOW - 3000 }], { tickets: {} })[0].rows[0]
+      .lastActiveAt,
+    ago(3000),
+  );
+});

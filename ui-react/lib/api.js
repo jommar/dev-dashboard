@@ -370,8 +370,16 @@ export const getClaudeTickets = (surface) =>
 
 // The Chat screen: `send` without a session starts a standalone chat (the reply names it); `stop`
 // ends the turn in flight. The stream is one chat's server-sent events (see ui/chat-stream.js).
-export const sendChat = (message, session) =>
-  watchRequest('/api/claude/chat/send', { method: 'POST', body: { message, session } });
+export const sendChat = (message, session, { agent, command } = {}) =>
+  watchRequest('/api/claude/chat/send', {
+    method: 'POST',
+    body: {
+      message,
+      session,
+      ...(agent !== undefined && { agent }),
+      ...(command !== undefined && { command }),
+    },
+  });
 export const stopChat = (session) =>
   watchRequest('/api/claude/chat/stop', { method: 'POST', body: { session } });
 // Ends the process of a listed session the CLI still labels working (the Sessions drawer's Stop).
@@ -393,7 +401,7 @@ export const getActiveSprintTickets = (keys) =>
 
 // `pr` names the spec PR a spec-review launch reviews, `browserId` the DevTools browser an e2e check
 // attaches to; no other phase sends either.
-export const launchClaude = (key, phase, { pr, browserId } = {}) =>
+export const launchClaude = (key, phase, { pr, browserId, agent, command } = {}) =>
   watchRequest('/api/claude/launch', {
     method: 'POST',
     body: {
@@ -401,26 +409,55 @@ export const launchClaude = (key, phase, { pr, browserId } = {}) =>
       phase,
       ...(pr !== undefined && { pr }),
       ...(browserId !== undefined && { browserId }),
+      ...(agent !== undefined && { agent }),
+      ...(command !== undefined && { command }),
     },
   });
 
 // `resend` asks for the saved answers to go to the session again even when nothing changed.
-export const answerClaude = (key, answers, { resend = false } = {}) =>
+export const answerClaude = (key, answers, { resend = false, agent, command } = {}) =>
   watchRequest('/api/claude/answers', {
     method: 'POST',
-    body: { key, answers, ...(resend && { resend: true }) },
+    body: {
+      key,
+      answers,
+      ...(resend && { resend: true }),
+      ...(agent !== undefined && { agent }),
+      ...(command !== undefined && { command }),
+    },
   });
 
-export const approveClaude = (key) =>
-  watchRequest('/api/claude/approve', { method: 'POST', body: { key } });
+export const approveClaude = (key, { agent, command } = {}) =>
+  watchRequest('/api/claude/approve', {
+    method: 'POST',
+    body: {
+      key,
+      ...(agent !== undefined && { agent }),
+      ...(command !== undefined && { command }),
+    },
+  });
 
 // Asks the ticket's failed workflow session, which the CLI still lists, to carry on.
-export const continueClaude = (key) =>
-  watchRequest('/api/claude/continue', { method: 'POST', body: { key } });
+export const continueClaude = (key, { agent, command } = {}) =>
+  watchRequest('/api/claude/continue', {
+    method: 'POST',
+    body: {
+      key,
+      ...(agent !== undefined && { agent }),
+      ...(command !== undefined && { command }),
+    },
+  });
 
 // Asks the ticket's review session to review its linked PRs again.
-export const rereviewClaude = (key) =>
-  watchRequest('/api/claude/rereview', { method: 'POST', body: { key } });
+export const rereviewClaude = (key, { agent, command } = {}) =>
+  watchRequest('/api/claude/rereview', {
+    method: 'POST',
+    body: {
+      key,
+      ...(agent !== undefined && { agent }),
+      ...(command !== undefined && { command }),
+    },
+  });
 
 // The prompt files behind the launcher: all three listed, and one saved or reset by name. A save
 // or a reset answers with the prompt's new entry.

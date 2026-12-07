@@ -22,6 +22,7 @@ const NO_ACTIVITY = Object.freeze({});
 // And for the standalone chats and the sessions' ids (a ticket key -> phase -> session uuid map).
 const NO_CHATS = Object.freeze([]);
 const NO_SESSION_IDS = Object.freeze({});
+const NO_ACP_SESSIONS = Object.freeze([]);
 
 // Every ticket's Claude status from one GET /api/claude/tickets, never one request per card.
 // It is read when the tab opens, every CLAUDE_POLL_MS while the tab is active and the page is
@@ -37,6 +38,7 @@ export function useClaudeTickets({ active, source, whileHidden = false }) {
   // The standalone chats (no ticket) and, per ticket and phase, the id of the session behind it.
   const [chats, setChats] = useState(NO_CHATS);
   const [sessionIds, setSessionIds] = useState(NO_SESSION_IDS);
+  const [acpSessions, setAcpSessions] = useState(NO_ACP_SESSIONS);
   // True once a read has answered: before that `byTicket` is the empty map, not an answer.
   const [loaded, setLoaded] = useState(false);
   const inFlight = useRef(false);
@@ -56,6 +58,7 @@ export function useClaudeTickets({ active, source, whileHidden = false }) {
       setLastActive((previous) => keepIfEqual(previous, activity));
       setChats((previous) => keepIfEqual(previous, result.chats ?? NO_CHATS));
       setSessionIds((previous) => keepIfEqual(previous, result.sessionIds ?? NO_SESSION_IDS));
+      setAcpSessions((previous) => keepIfEqual(previous, result.acpSessions ?? NO_ACP_SESSIONS));
     } finally {
       inFlight.current = false;
     }
@@ -105,18 +108,25 @@ export function useClaudeTickets({ active, source, whileHidden = false }) {
     async (key, answers, options) => settle(key, await answerClaude(key, answers, options)),
     [settle],
   );
-  const approve = useCallback(async (key) => settle(key, await approveClaude(key)), [settle]);
-  const continueSession = useCallback(
-    async (key) => settle(key, await continueClaude(key)),
+  const approve = useCallback(
+    async (key, options) => settle(key, await approveClaude(key, options)),
     [settle],
   );
-  const rereview = useCallback(async (key) => settle(key, await rereviewClaude(key)), [settle]);
+  const continueSession = useCallback(
+    async (key, options) => settle(key, await continueClaude(key, options)),
+    [settle],
+  );
+  const rereview = useCallback(
+    async (key, options) => settle(key, await rereviewClaude(key, options)),
+    [settle],
+  );
 
   return {
     byTicket,
     lastActive,
     chats,
     sessionIds,
+    acpSessions,
     loaded,
     launch,
     answer,

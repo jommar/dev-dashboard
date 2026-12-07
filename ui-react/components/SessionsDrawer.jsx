@@ -49,6 +49,8 @@ const searchText = (row, now) =>
   [
     row.title ?? row.ticket,
     phaseOf(row.phase),
+    row.acp?.label ?? '',
+    row.acp?.agent ?? '',
     stateText(row),
     row.goTo ? copyWord(row.goTo) : '',
     isQuiet(row, now) ? 'quiet' : '',
@@ -62,6 +64,7 @@ const dressed = (row) => {
   const state = stateText(row);
   return {
     ...row,
+    acp: row.acp ?? null,
     meta,
     words,
     mark: <StatusMark status={MARK[row.state]} />,
@@ -149,7 +152,7 @@ export function SessionsDrawer({ groups, open, onToggle, onOpenSession, notify, 
   };
   const openRow = (ticket, phase) => {
     onOpenSession(ticket, phase);
-    if (phase === 'chat') tab.current?.focus();
+    if (phase === 'chat' || (phase === 'acp' && ticket.startsWith('acp-'))) tab.current?.focus();
   };
 
   const copy = async (key, command) => {

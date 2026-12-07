@@ -1495,3 +1495,49 @@ test('chat usage: the head shows the session token tally, asked for per idle vie
   await chatSay(page, SESSION, 'state', { state: 'idle', turn: turn() });
   await expect.poll(() => dashboard.data.claude.usage.asks).toHaveLength(2);
 });
+
+test('chat supports selecting non-default ACP agent for new chats, badges, and opaque ACP session IDs in URL', async ({
+  page,
+  dashboard,
+}) => {
+  const opaque = 'ses_opencode_99aabb';
+  dashboard.data.claude.chats.push({
+    ...chatEntry(opaque, 'done', hour, 'OpenCode chat'),
+    acp: { agent: 'opencode', label: 'OpenCode', command: 'opencode acp' },
+  });
+  await page.goto('/#/chat');
+  const select = page.getByTestId('chat-acp-agent');
+  const command = page.getByTestId('chat-acp-command');
+  await expect(select).toHaveValue('claude');
+  await expect(command).toHaveValue('claude-agent-acp');
+
+  await select.selectOption('codex');
+  await expect(command).toHaveValue('codex-acp');
+
+  await composer(page).fill('Use Codex ACP');
+  await composer(page).press('Enter');
+
+  await expect(page).toHaveURL(new RegExp(`#/chat\\?session=${CHAT_SESSION_ID}$`));
+  expect(callsTo(dashboard, '/api/claude/chat/send').map((call) => call.body)).toEqual([
+    { message: 'Use Codex ACP', agent: 'codex', command: 'codex-acp' },
+  ]);
+  await expect(page.getByTestId('chat-acp-badge')).toHaveText('Codex');
+
+  // Opaque non-UUID ACP session ID (e.g. OpenCode ses_...) stays on that session without resetting to New chat.
+  await page.goto(`/#/chat?session=${opaque}`);
+  await expect(page.getByTestId('chat-acp-agent')).toHaveCount(0);
+  await expect(page.getByTestId('chat-acp-badge')).toHaveText('OpenCode');
+  await chatSay(
+    page,
+    opaque,
+    'hello',
+    hello({
+      session: opaque,
+      title: 'OpenCode chat',
+      items: [USER, ANSWER],
+      acp: { agent: 'opencode', label: 'OpenCode', command: 'opencode acp' },
+    }),
+  );
+  await expect(page.getByTestId('chat-title')).toHaveText('OpenCode chat');
+  await expect(page.getByTestId('chat-message-a1')).toContainText(ANSWER.text);
+});

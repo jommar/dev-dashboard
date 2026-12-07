@@ -1306,9 +1306,15 @@ test('scenario 56: Resend answers is off while a session works', async ({ page, 
 
 const focusOrder = async (page, until) => {
   const seen = [];
-  for (let step = 0; step < 20; step += 1) {
-    const id = await page.evaluate(() => document.activeElement?.dataset?.testid ?? null);
-    seen.push(id);
+  for (let step = 0; step < 25; step += 1) {
+    const { id, isBody } = await page.evaluate(() => ({
+      id: document.activeElement?.dataset?.testid ?? null,
+      isBody: document.activeElement?.classList?.contains('claude-dialog-body') ?? false,
+    }));
+    // Scrollable .claude-dialog-body may receive initial focus when content overflows at 1280x720.
+    if (!(step === 0 && id === null && isBody)) {
+      seen.push(id);
+    }
     if (id === until) break;
     await page.keyboard.press('Tab');
   }
@@ -1368,6 +1374,8 @@ test('scenario 57: tab order follows the page: steps, session chip, Groom, answe
   await openDialog(page);
 
   expect(await focusOrder(page, 'claude-dialog-close')).toEqual([
+    'claude-acp-agent',
+    'claude-acp-command',
     'claude-action-investigate',
     'claude-action-goto-investigate',
     'claude-copy-prompt-investigate',
@@ -1380,6 +1388,7 @@ test('scenario 57: tab order follows the page: steps, session chip, Groom, answe
     'claude-action-e2e',
     'claude-action-review-request',
     'claude-copy-prompt-review-request',
+    'claude-acp-prompt',
     'claude-questions-resend',
     'claude-question-q1',
     'claude-prompts-open',

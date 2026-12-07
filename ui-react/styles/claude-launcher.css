@@ -903,3 +903,178 @@
   border-color: var(--support);
   background: color-mix(in srgb, var(--support) 82%, var(--strong));
 }
+
+/* ---- Agent prompt (ACP) --------------------------------------------------
+   Direct prompt/response section inside the Claude dialog. Tokens only, zero literal colours. */
+.claude-acp-bar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  min-width: 0;
+  padding-bottom: var(--s3);
+  border-bottom: 1px solid var(--border);
+}
+.claude-step-acp {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 var(--s2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
+}
+.claude-acp {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  min-width: 0;
+  padding-top: var(--s3);
+  border-top: 1px solid var(--border);
+}
+.claude-acp-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1) var(--s2);
+}
+.claude-acp-session {
+  margin-left: auto;
+  padding: 1px var(--s2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
+}
+.claude-acp-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 11rem) minmax(0, 1fr);
+  gap: var(--s2);
+  min-width: 0;
+}
+@media (max-width: 559px) {
+  .claude-acp-controls {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.claude-acp-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  min-width: 0;
+  color: var(--muted);
+  font-size: var(--fs-xs);
+}
+.claude-acp-select,
+.claude-acp-command,
+.claude-acp-prompt {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 6px var(--s2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  transition: border-color 120ms var(--ease-out);
+}
+.claude-acp-command {
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+}
+.claude-acp-prompt {
+  min-height: calc(3lh + 14px);
+  max-height: calc(10lh + 14px);
+  field-sizing: content;
+  overflow-y: auto;
+  resize: vertical;
+}
+.claude-acp-select:focus-visible,
+.claude-acp-command:focus-visible,
+.claude-acp-prompt:focus-visible {
+  outline: 2px solid var(--support);
+  outline-offset: 1px;
+}
+.claude-acp-select:disabled,
+.claude-acp-command:disabled,
+.claude-acp-prompt:disabled {
+  color: var(--muted);
+  cursor: not-allowed;
+}
+.claude-acp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+}
+.claude-acp-transcript {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  min-width: 0;
+  max-height: 18rem;
+  padding: var(--s2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  overflow-y: auto;
+}
+.claude-acp-message {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  min-width: 0;
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel2);
+}
+.claude-acp-message[data-role='user'] {
+  border-color: color-mix(in srgb, var(--support) 40%, var(--border));
+  background: color-mix(in srgb, var(--support) 8%, var(--panel2));
+}
+.claude-acp-message-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s1) var(--s2);
+  font-size: var(--fs-xs);
+}
+.claude-acp-message-sender {
+  color: var(--strong);
+  font-weight: 600;
+}
+.claude-acp-message[data-role='user'] .claude-acp-message-sender {
+  color: var(--support);
+}
+.claude-acp-message-meta {
+  margin-left: auto;
+  color: var(--muted);
+  font-family: var(--mono);
+}
+.claude-acp-message-text {
+  color: var(--text);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.claude-acp-message[data-role='assistant'] .claude-acp-message-text {
+  color: var(--strong);
+}
+.claude-acp-pending {
+  padding: var(--s1) var(--s2);
+  color: var(--muted);
+  font-size: var(--fs-xs);
+}
+@media (prefers-reduced-motion: reduce) {
+  .claude-acp-select,
+  .claude-acp-command,
+  .claude-acp-prompt {
+    transition: none;
+  }
+}

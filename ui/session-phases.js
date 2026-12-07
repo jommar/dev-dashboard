@@ -14,6 +14,7 @@ export const PHASES = {
     color: '--phase-review-request',
   },
   chat: { words: 'Chat', icon: 'chat', color: '--phase-chat' },
+  acp: { words: 'ACP chat', icon: 'chat', color: '--phase-chat' },
 };
 
 // The words of a phase; one the table does not know is shown as it is.

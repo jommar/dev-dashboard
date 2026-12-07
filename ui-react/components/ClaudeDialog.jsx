@@ -24,6 +24,15 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Button, DashboardTooltip } from './Primitives.jsx';
 import { QuestionOptions } from './QuestionOptions.jsx';
 import { ClaudePromptsEditor } from './ClaudePromptsEditor.jsx';
+import { ClaudeAcpPrompt } from './ClaudeAcpPrompt.jsx';
+import {
+  ACP_PRESETS,
+  acpOverrideOptions,
+  getAcpPreference,
+  labelForAcpAgent,
+  matchAcpPresetByCommand,
+  setAcpPreference,
+} from '../lib/acp-preference.js';
 import { CopyPromptButton } from './CopyPromptButton.jsx';
 import { UseInServices } from './UseInServices.jsx';
 import { LazyDialog } from './ScreenSlot.jsx';
@@ -193,6 +202,21 @@ const INDEPENDENT_NOTES = {
   },
 };
 
+function AcpStepBadge({ acpSessions, acpMeta, phase }) {
+  const session = acpSessions?.[phase];
+  if (!session) return null;
+  const meta = typeof session === 'object' ? session : acpMeta?.[phase];
+  const label = meta?.label || meta?.agent;
+  const id = typeof session === 'string' ? session : session.sessionId;
+  const text = [label, id ? id.slice(0, 8) : ''].filter(Boolean).join(' · ');
+  if (!text) return null;
+  return (
+    <span className="claude-step-acp" data-testid={`claude-step-acp-${phase}`}>
+      {text}
+    </span>
+  );
+}
+
 // One button of the independent row, with its session chip once the action has a session. The note
 // is the button's tooltip; a span carries it so a disabled button still shows it on hover.
 function IndependentAction({
@@ -203,6 +227,8 @@ function IndependentAction({
   noteId,
   disabled,
   hasSession,
+  acpSessions,
+  acpMeta,
   onRun,
   onGoTo,
   ticketKey,
@@ -240,6 +266,7 @@ function IndependentAction({
         />
       )}
       {hasSession && <SessionChip phase={phase} onGoTo={onGoTo} />}
+      <AcpStepBadge acpSessions={acpSessions} acpMeta={acpMeta} phase={phase} />
     </span>
   );
 }
@@ -291,6 +318,14 @@ export function ClaudeDialog({
   const [continueResult, setContinueResult] = useState('');
   const [copy, setCopy] = useState(null);
   const [editingPrompts, setEditingPrompts] = useState(false);
+  const [acpPresets, setAcpPresets] = useState(ACP_PRESETS);
+  const [acpAgentState, setAcpAgentState] = useState(() => getAcpPreference());
+  const [acpPrompt, setAcpPrompt] = useState('');
+  const [acpSessionId, setAcpSessionId] = useState('');
+  const [acpMessages, setAcpMessages] = useState([]);
+  const [acpStopReason, setAcpStopReason] = useState('');
+  const [acpError, setAcpError] = useState('');
+  const [acpSending, setAcpSending] = useState(false);
   // The Markdown viewer opened over this dialog: `{ name }` is the file to open first (or null).
   const [viewing, setViewing] = useState(null);
   // The e2e check's two-step dialog, opened over this one.
@@ -309,7 +344,26 @@ export function ClaudeDialog({
       close.current();
     };
     dialog.addEventListener('cancel', cancel);
+    const controller = new AbortController();
+    fetch('/api/claude/acp/agents', { signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (controller.signal.aborted || !Array.isArray(data?.agents) || !data.agents.length) {
+          return;
+        }
+        setAcpPresets(
+          data.agents.map((item) => ({
+            id: item.id,
+            label: item.label,
+            defaultCommand: item.defaultCommand,
+          })),
+        );
+      })
+      .catch(() => {
+        /* Keep built-in preset defaults if hydration is aborted or unavailable. */
+      });
     return () => {
+      controller.abort('unmount');
       dialog.removeEventListener('cancel', cancel);
       if (dialog.open) dialog.close();
       document
@@ -357,6 +411,41 @@ export function ClaudeDialog({
     return result;
   };
 
+  const acpOpts = acpOverrideOptions(acpAgentState);
+  const handleAcpAgentSelect = (event) => {
+    const nextAgent = event.target.value;
+    let nextCommand = acpAgentState.command;
+    if (nextAgent !== 'custom') {
+      const preset = acpPresets.find((item) => item.id === nextAgent);
+      if (preset) nextCommand = preset.defaultCommand;
+    }
+    const next = {
+      agent: nextAgent,
+      command: nextCommand,
+      label: labelForAcpAgent(nextAgent, acpPresets),
+    };
+    setAcpAgentState(next);
+    setAcpSessionId('');
+    setAcpStopReason('');
+    setAcpError('');
+    setAcpPreference(next);
+  };
+  const handleAcpCommandInput = (event) => {
+    const nextCommand = event.target.value;
+    const matched = matchAcpPresetByCommand(nextCommand, acpPresets);
+    const nextAgent = matched ? matched.id : 'custom';
+    const next = {
+      agent: nextAgent,
+      command: nextCommand,
+      label: labelForAcpAgent(nextAgent, acpPresets),
+    };
+    setAcpAgentState(next);
+    setAcpSessionId('');
+    setAcpStopReason('');
+    setAcpError('');
+    setAcpPreference(next);
+  };
+
   // Only what differs from the saved answer is sent.
   const changed = Object.fromEntries(
     questions
@@ -368,7 +457,7 @@ export function ClaudeDialog({
   const save = async (event) => {
     event.preventDefault();
     setSendResult('');
-    const result = await run(() => answer(ticketKey, dirty ? changed : []));
+    const result = await run(() => answer(ticketKey, dirty ? changed : [], acpOpts));
     if (!result.ok) return;
     setSendResult(sendText(result, reasonText, harness));
     // The saved drafts are dropped; whatever was typed while the request ran is kept.
@@ -380,27 +469,27 @@ export function ClaudeDialog({
   // Sends the saved answers again, whether or not they changed; unsaved edits stay as drafts.
   const resend = async () => {
     setSendResult('');
-    const result = await run(() => answer(ticketKey, [], { resend: true }));
+    const result = await run(() => answer(ticketKey, [], { resend: true, ...acpOpts }));
     if (result.ok) setSendResult(sendText(result, reasonText, harness));
   };
 
   const approvePlan = async () => {
     setApproveResult('');
-    const result = await run(() => approve(ticketKey));
+    const result = await run(() => approve(ticketKey, acpOpts));
     if (result.ok) setApproveResult(approveText(result, reasonText, harness));
   };
 
   // Messages the failed workflow session to carry on; the card follows the next poll.
   const continueRun = async () => {
     setContinueResult('');
-    const result = await run(() => continueSession(ticketKey));
+    const result = await run(() => continueSession(ticketKey, acpOpts));
     if (result.ok) setContinueResult(continueText(result, reasonText, harness));
   };
 
   // The e2e dialog's Start: a refusal comes back as the sentence to show, whether to start over and
   // whether the browser is no longer the dialog's to stop (after a timeout a session may exist).
-  const startE2e = async (browserId) => {
-    const result = await launch(ticketKey, E2E, { browserId });
+  const startE2e = async (browserId, e2eAcpOpts = acpOpts) => {
+    const result = await launch(ticketKey, E2E, { browserId, ...e2eAcpOpts });
     if (result.ok) return result;
     return {
       ok: false,
@@ -423,9 +512,9 @@ export function ClaudeDialog({
 
   const steps = workflowSteps(entry);
   const runs = {
-    investigate: () => run(() => launch(ticketKey, INVESTIGATE)),
+    investigate: () => run(() => launch(ticketKey, INVESTIGATE, acpOpts)),
     approve: approvePlan,
-    implement: () => run(() => launch(ticketKey, IMPLEMENT)),
+    implement: () => run(() => launch(ticketKey, IMPLEMENT, acpOpts)),
   };
   const blockOf = {
     investigate: blocks.investigate,
@@ -489,6 +578,45 @@ export function ClaudeDialog({
             <ClaudePromptsEditor ticketKey={ticketKey} />
           ) : (
             <>
+              <div className="claude-acp-bar" data-testid="claude-acp-bar">
+                <div className="claude-acp-controls">
+                  <label className="claude-acp-field">
+                    ACP Agent
+                    <select
+                      className="claude-acp-select"
+                      data-testid="claude-acp-agent"
+                      aria-label="ACP agent"
+                      value={acpAgentState.agent}
+                      disabled={acpSending || busy}
+                      onChange={handleAcpAgentSelect}
+                    >
+                      {acpPresets.map((preset) => (
+                        <option key={preset.id} value={preset.id}>
+                          {preset.label}
+                        </option>
+                      ))}
+                      <option value="custom">Custom command</option>
+                    </select>
+                  </label>
+                  <label className="claude-acp-field">
+                    ACP Command
+                    <input
+                      type="text"
+                      className="claude-acp-command"
+                      data-testid="claude-acp-command"
+                      aria-label="ACP command"
+                      value={acpAgentState.command}
+                      disabled={acpSending || busy}
+                      autoComplete="off"
+                      data-lpignore="true"
+                      data-1p-ignore="true"
+                      data-bwignore="true"
+                      onChange={handleAcpCommandInput}
+                    />
+                  </label>
+                </div>
+              </div>
+
               <ol className="claude-steps" aria-label="Workflow">
                 {steps.map((step) => (
                   <li
@@ -530,6 +658,11 @@ export function ClaudeDialog({
                       {goTo[step.phase] && (
                         <SessionChip phase={step.phase} onGoTo={() => copyCommand(step.phase)} />
                       )}
+                      <AcpStepBadge
+                        acpSessions={entry.acpSessions}
+                        acpMeta={entry.acp}
+                        phase={step.phase}
+                      />
                       <CopyPromptButton
                         ticketKey={ticketKey}
                         name={step.phase}
@@ -681,7 +814,9 @@ export function ClaudeDialog({
                     phase="groom"
                     disabled={busy || Boolean(blocks.groom)}
                     hasSession={Boolean(goTo.groom)}
-                    onRun={() => run(() => launch(ticketKey, GROOM))}
+                    acpSessions={entry.acpSessions}
+                    acpMeta={entry.acp}
+                    onRun={() => run(() => launch(ticketKey, GROOM, acpOpts))}
                     onGoTo={() => copyCommand('groom')}
                     ticketKey={ticketKey}
                     promptName={GROOM}
@@ -698,6 +833,8 @@ export function ClaudeDialog({
                     phase="e2e"
                     disabled={busy || Boolean(blocks.e2e)}
                     hasSession={Boolean(goTo.e2e)}
+                    acpSessions={entry.acpSessions}
+                    acpMeta={entry.acp}
                     onRun={() => setChecking(true)}
                     onGoTo={() => copyCommand('e2e')}
                   />
@@ -709,7 +846,9 @@ export function ClaudeDialog({
                     phase="reviewRequest"
                     disabled={busy || Boolean(blocks.reviewRequest)}
                     hasSession={Boolean(goTo.reviewRequest)}
-                    onRun={() => run(() => launch(ticketKey, REVIEW_REQUEST))}
+                    acpSessions={entry.acpSessions}
+                    acpMeta={entry.acp}
+                    onRun={() => run(() => launch(ticketKey, REVIEW_REQUEST, acpOpts))}
                     onGoTo={() => copyCommand('reviewRequest')}
                     ticketKey={ticketKey}
                     promptName={REVIEW_REQUEST}
@@ -769,6 +908,24 @@ export function ClaudeDialog({
                   <VerdictChip side="e2e" label="Verdict" verdict={entry.e2e.verdict} />
                 )}
               </section>
+
+              <ClaudeAcpPrompt
+                ticketKey={ticketKey}
+                agent={acpAgentState.agent}
+                command={acpAgentState.command}
+                presets={acpPresets}
+                prompt={acpPrompt}
+                onPromptChange={setAcpPrompt}
+                sessionId={acpSessionId}
+                onSessionIdChange={setAcpSessionId}
+                messages={acpMessages}
+                onMessagesChange={setAcpMessages}
+                stopReason={acpStopReason}
+                onStopReasonChange={setAcpStopReason}
+                error={acpError}
+                onErrorChange={setAcpError}
+                onSendingChange={setAcpSending}
+              />
 
               {entry.reason === 'answers_not_sent' && (
                 <p className="claude-note" data-testid="claude-answers-hint">

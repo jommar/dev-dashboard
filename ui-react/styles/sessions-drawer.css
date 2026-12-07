@@ -125,6 +125,15 @@
   font-size: var(--fs-sm);
   font-weight: 600;
 }
+.sessions-row-agent {
+  flex: none;
+  padding: 0 var(--s1);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
 .sessions-row-detail {
   min-width: 0;
   overflow: hidden;
