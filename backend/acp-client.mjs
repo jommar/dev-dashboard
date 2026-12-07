@@ -229,6 +229,17 @@ export function createAcpClient({
       }
     };
 
+    const resetTimeoutTimer = () => {
+      if (closed || terminationReason) return;
+      clearTimeoutTimer();
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        timeoutTimer = scheduleTimer(timeoutMs, () => {
+          timeoutTimer = null;
+          terminate('timed_out', 'timeout');
+        });
+      }
+    };
+
     const clearAllTimers = () => {
       clearStartupTimer();
       clearTimeoutTimer();
@@ -567,6 +578,7 @@ export function createAcpClient({
 
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (chunk) => {
+      resetTimeoutTimer();
       pendingLine += chunk;
       for (let end = pendingLine.indexOf('\n'); end !== -1; end = pendingLine.indexOf('\n')) {
         const line = pendingLine.slice(0, end);
@@ -617,12 +629,7 @@ export function createAcpClient({
         terminate('timed_out', 'timeout');
       });
     }
-    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-      timeoutTimer = scheduleTimer(timeoutMs, () => {
-        timeoutTimer = null;
-        terminate('timed_out', 'timeout');
-      });
-    }
+    resetTimeoutTimer();
 
     const cleanup = () => {
       clearStartupTimer();

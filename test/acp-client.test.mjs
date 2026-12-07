@@ -387,6 +387,67 @@ test('timeoutMs triggers timed_out (502 CLAUDE_FAILED) and clears timers on clos
   assert.equal(logs[0].includes('never-finish-prompt'), false);
 });
 
+test('timeoutMs resets on agent stdout activity (inactivity timeout)', async () => {
+  const fakeChild = new EventEmitter();
+  fakeChild.pid = 7777;
+  fakeChild.stdin = new PassThrough();
+  fakeChild.stdout = new PassThrough();
+  fakeChild.stderr = new PassThrough();
+  fakeChild.kill = () => {};
+
+  const sent = [];
+  fakeChild.stdin.setEncoding('utf8');
+  fakeChild.stdin.on('data', (chunk) => {
+    for (const line of chunk.split('\n').filter(Boolean)) {
+      sent.push(JSON.parse(line));
+    }
+  });
+
+  const client = createAcpClient({ spawn: () => fakeChild });
+  const callPromise = client.call({
+    command: 'active-agent',
+    args: [],
+    cwd: WORK_DIR,
+    prompt: 'long-work',
+    timeoutMs: 80,
+  });
+
+  await new Promise((r) => setImmediate(r));
+  fakeChild.stdout.write(
+    `${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1, agentCapabilities: {} } })}\n`,
+  );
+  await new Promise((r) => setImmediate(r));
+  fakeChild.stdout.write(
+    `${JSON.stringify({ jsonrpc: '2.0', id: 2, result: { sessionId: 'sess-active' } })}\n`,
+  );
+
+  // Send 4 chunks spaced 35ms apart (total 140ms > 80ms timeoutMs); each resets the inactivity timer.
+  for (let i = 0; i < 4; i += 1) {
+    await new Promise((r) => setTimeout(r, 35));
+    fakeChild.stdout.write(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'sess-active',
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `part-${i} ` },
+          },
+        },
+      })}\n`,
+    );
+  }
+
+  fakeChild.stdout.write(
+    `${JSON.stringify({ jsonrpc: '2.0', id: 3, result: { stopReason: 'end_turn' } })}\n`,
+  );
+  const res = await callPromise;
+  assert.equal(res.stopReason, 'end_turn');
+  assert.equal(res.text, 'part-0 part-1 part-2 part-3 ');
+  fakeChild.emit('close', 0);
+});
+
 test('spawn_failed, stdin error safety, and prompt/stderr redaction on failures', async () => {
   const logs = [];
   const client = createAcpClient({ log: (line) => logs.push(line) });
