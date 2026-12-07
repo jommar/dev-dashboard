@@ -24,6 +24,9 @@ import { createSlackWatchStore, isSessionId } from './slack-watch-store.mjs';
 import { buildSessions, defaultHarness, harnessMeta } from './harness/index.mjs';
 import { createClaudeLauncher, failed } from './claude-launcher.mjs';
 import { createClaudeChat } from './claude-chat.mjs';
+import { createAcpClient, isAcpSessionId } from './acp-client.mjs';
+import { createAcpWorkflow } from './acp-workflow.mjs';
+import { createAcpDialog } from './acp-dialog.mjs';
 import { createUsageReader } from './claude-usage.mjs';
 import { createClaudeArtifacts } from './claude-artifacts.mjs';
 import { PROMPT_NAMES, createPromptStore } from './claude-prompts.mjs';
@@ -256,7 +259,7 @@ function specReviewResponse(data) {
 
 // The routes whose failures never log a message: what was said in a chat or a Slack watch can end up in
 // the text of the error that refused it.
-const SILENT_MESSAGE_ROUTES = ['/api/claude/chat', '/api/slack/'];
+const SILENT_MESSAGE_ROUTES = ['/api/claude/chat', '/api/slack/', '/api/claude/acp'];
 
 // One `[http]` line for a server failure (status 500 or more). A 4xx is the caller's mistake and its
 // message may quote the query or a header, so it logs nothing. Route is the pathname alone (never the
@@ -293,16 +296,35 @@ export function createHttpHandler({ settings, manager, integrations = {} }) {
   const claudePrompts = integrations.claudePrompts || createPromptStore();
   const claudeArtifacts = integrations.claudeArtifacts || createClaudeArtifacts();
   const browserDevtools = integrations.browserDevtools || createBrowserDevtools();
+  const useAcpDefaults =
+    !integrations.claudeLauncher && !integrations.claudeSessions && !integrations.harness;
+  const acpClient = integrations.acpClient || (useAcpDefaults ? createAcpClient() : null);
+  const acpWorkflow =
+    integrations.acpWorkflow || (acpClient ? createAcpWorkflow({ acpClient }) : null);
+  const acpDialog =
+    integrations.acpDialog || createAcpDialog(acpClient ? { acpClient } : undefined);
+  let claudeChatRef = null;
+  const isChatHeld = (id) => claudeChatRef?.isHeld?.(id) ?? false;
   const claudeLauncher =
     integrations.claudeLauncher ||
-    createClaudeLauncher({ claudeSessions, harness, browsers: browserDevtools });
+    createClaudeLauncher({
+      claudeSessions,
+      harness,
+      browsers: browserDevtools,
+      acpWorkflow,
+      isExternalHeld: isChatHeld,
+    });
   const claudeChat =
     integrations.claudeChat ||
     createClaudeChat({
       claudeSessions,
       harness,
+      acpClient,
+      acpWorkflow,
+      acpDialog,
       launchedName: (id) => claudeLauncher.launchedName?.(id) ?? null,
     });
+  claudeChatRef = claudeChat;
   const claudeUsage = integrations.claudeUsage || createUsageReader({ harness });
   const upstreamHealth = integrations.upstreamHealth || defaultUpstreamHealth;
   const log = integrations.log || defaultLog;
@@ -317,6 +339,8 @@ export function createHttpHandler({ settings, manager, integrations = {} }) {
       store: slackWatchStore,
       settings,
       sessions: claudeSessions,
+      acpWorkflow,
+      isExternalHeld: isChatHeld,
       claudeHomeReadable: harness.homeReadable,
     });
   const api = {
@@ -438,29 +462,58 @@ export function createHttpHandler({ settings, manager, integrations = {} }) {
   };
   const claudeRoutes = {
     // The launcher's reply and, beside it, the standalone chats: one poll for the bar and the Chat screen.
-    'GET /api/claude/tickets': async () => ({
-      ...(await claudeLauncher.list()),
-      chats: await claudeChat.list(),
-    }),
+    'GET /api/claude/tickets': async () => {
+      const acpSessions = acpDialog.list?.() ?? [];
+      return {
+        ...(await claudeLauncher.list()),
+        chats: await claudeChat.list(),
+        ...(acpSessions.length > 0 && { acpSessions }),
+      };
+    },
     'POST /api/claude/launch': async (req) => {
-      const { key, phase, pr, browserId } = await readJson(req);
-      return claudeLauncher.launch({ key, phase, pr, browserId });
+      const { key, phase, pr, browserId, agent, command } = await readJson(req);
+      return claudeLauncher.launch({
+        key,
+        phase,
+        pr,
+        browserId,
+        ...(agent !== undefined && { agent }),
+        ...(command !== undefined && { command }),
+      });
     },
     'POST /api/claude/answers': async (req) => {
-      const { key, answers, resend } = await readJson(req);
-      return claudeLauncher.answer({ key, answers, resend });
+      const { key, answers, resend, agent, command } = await readJson(req);
+      return claudeLauncher.answer({
+        key,
+        answers,
+        resend,
+        ...(agent !== undefined && { agent }),
+        ...(command !== undefined && { command }),
+      });
     },
     'POST /api/claude/approve': async (req) => {
-      const { key } = await readJson(req);
-      return claudeLauncher.approve({ key });
+      const { key, agent, command } = await readJson(req);
+      return claudeLauncher.approve({
+        key,
+        ...(agent !== undefined && { agent }),
+        ...(command !== undefined && { command }),
+      });
     },
     'POST /api/claude/continue': async (req) => {
-      const { key } = await readJson(req);
-      return claudeLauncher.continueSession({ key });
+      const { key, agent, command } = await readJson(req);
+      return claudeLauncher.continueSession({
+        key,
+        ...(agent !== undefined && { agent }),
+        ...(command !== undefined && { command }),
+      });
     },
     'POST /api/claude/rereview': async (req) => {
-      const { key } = await readJson(req);
-      return claudeLauncher.rereview({ key });
+      const { key, agent, command } = await readJson(req);
+      return claudeLauncher.rereview({
+        key,
+        ...(agent !== undefined && { agent }),
+        ...(command !== undefined && { command }),
+      });
     },
     // Token tallies for up to MAX_USAGE_SESSIONS sessions, read on request only: never part of the
     // tickets poll above, which stays stat-only. The reply holds numbers and model ids, no path.
@@ -470,10 +523,23 @@ export function createHttpHandler({ settings, manager, integrations = {} }) {
       const ids = (queryParam(req, 'sessions') ?? '').split(',');
       if (ids.length > MAX_USAGE_SESSIONS)
         throw httpError('INVALID_SESSION', 'Too many sessions.', 400);
-      ids.forEach(requireSessionId);
+      for (const id of ids) {
+        const knownAcp =
+          isAcpSessionId(id) &&
+          Boolean(
+            acpWorkflow?.hasSession?.(id) ||
+            acpDialog?.hasSession?.(id) ||
+            claudeChat.hasAcpSession?.(id),
+          );
+        if (!isSessionId(id) && !knownAcp) {
+          throw httpError('INVALID_SESSION', 'Invalid session id.', 400);
+        }
+      }
       // One reader call per request, so its byte budget is shared by all the ids.
       const filesById = {};
-      for (const id of new Set(ids)) filesById[id] = await claudeSessions.transcriptFiles(id);
+      for (const id of new Set(ids)) {
+        filesById[id] = isSessionId(id) ? await claudeSessions.transcriptFiles(id) : [];
+      }
       return { sessions: await claudeUsage.tallyMany(filesById) };
     },
     'GET /api/claude/prompts': () => ({ ok: true, prompts: claudePrompts.list() }),
@@ -497,8 +563,13 @@ export function createHttpHandler({ settings, manager, integrations = {} }) {
       claudeArtifacts.readProof(queryParam(req, 'key'), queryParam(req, 'run')),
     // The chat module validates the body, so nothing is read or started for a bad one.
     'POST /api/claude/chat/send': async (req) => {
-      const { message, session } = await readJson(req);
-      return claudeChat.send({ message, session });
+      const { message, session, agent, command } = await readJson(req);
+      return claudeChat.send({
+        message,
+        session,
+        ...(agent !== undefined && { agent }),
+        ...(command !== undefined && { command }),
+      });
     },
     'POST /api/claude/chat/stop': async (req) => {
       const { session } = await readJson(req);
@@ -508,6 +579,31 @@ export function createHttpHandler({ settings, manager, integrations = {} }) {
     'POST /api/claude/stop': async (req) => {
       const { session } = await readJson(req);
       return claudeChat.stopSession({ session });
+    },
+    'GET /api/claude/acp/agents': () => ({ ok: true, ...acpDialog.listAgents() }),
+    'POST /api/claude/acp/prompt': async (req, res) => {
+      const { key, prompt, agent, command, sessionId } = await readJson(req);
+      const controller = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) controller.abort('disconnect');
+      };
+      res.on('close', onClose);
+      try {
+        return await acpDialog.prompt({
+          key,
+          prompt,
+          agent,
+          command,
+          sessionId,
+          signal: controller.signal,
+        });
+      } finally {
+        res.off('close', onClose);
+      }
+    },
+    'POST /api/claude/acp/cancel': async (req) => {
+      const { key, sessionId } = await readJson(req);
+      return acpDialog.cancel({ key, sessionId });
     },
   };
   // A prompt store call: its refusal of a bad text passes as it is, anything the disk does is a
@@ -791,7 +887,8 @@ export function createHttpHandler({ settings, manager, integrations = {} }) {
         healthRoutes[routeKey] ||
         promptRoutes[routeKey];
       if (tableRoute) {
-        json(res, 200, await tableRoute(req));
+        const result = await tableRoute(req, res);
+        if (!res.writableEnded && !res.destroyed) json(res, 200, result);
         return;
       }
       if (pathname.startsWith('/api/')) {
@@ -1052,6 +1149,8 @@ export function createHttpHandler({ settings, manager, integrations = {} }) {
         'INVALID_LINK',
         'INVALID_SESSION',
         'INVALID_MESSAGE',
+        'INVALID_AGENT',
+        'ACP_CANCELLED',
         'WATCH_DISABLED',
         'WATCH_PAUSED',
         'INVALID_TICKET',
@@ -1096,6 +1195,7 @@ export function createHttpHandler({ settings, manager, integrations = {} }) {
             ? error.statusHint
             : 502;
       logFailure(log, req, error, status, code);
+      if (res.writableEnded || res.destroyed) return;
       json(res, status, {
         code,
         error:
@@ -1118,6 +1218,8 @@ export function createHttpHandler({ settings, manager, integrations = {} }) {
   handler.close = () => {
     slackWatcher.stop();
     claudeChat.close();
+    acpWorkflow?.close?.();
+    acpDialog.close?.();
     devtoolsStreams.close();
     browserScreencast.close?.();
     unsubscribe?.();

@@ -1968,6 +1968,7 @@ function claudeData() {
     // `chats` as the server lists them, `sessionIds` as `{ [key]: { [phase]: uuid } }` (sparse).
     chats: [],
     sessionIds: {},
+    acpSessions: [],
     // What GET /api/active-sprint-tickets knows: the tickets Jira puts in an active sprint, each
     // one's Jira status name, and whether Jira can say (`available: false` is an unreachable or
     // unconfigured Jira). `asks` logs each key list.
@@ -1986,6 +1987,18 @@ function claudeData() {
         Object.keys(CLAUDE_PROMPT_LABELS).map((name) => [name, claudePromptEntry(name)]),
       ),
       failures: [],
+    },
+    acp: {
+      defaultAgent: 'claude',
+      agents: [
+        { id: 'claude', label: 'Claude Code', defaultCommand: 'claude-agent-acp', available: true },
+        { id: 'codex', label: 'Codex', defaultCommand: 'codex-acp', available: true },
+        { id: 'opencode', label: 'OpenCode', defaultCommand: 'opencode acp', available: true },
+        { id: 'antigravity', label: 'Antigravity', defaultCommand: 'agy acp', available: true },
+      ],
+      responses: [],
+      cancelResponse: null,
+      nextSessionNum: 1,
     },
   };
 }
@@ -2190,6 +2203,14 @@ function claudeResponse(url, method, { claude, devtools }, body) {
         : { available: false, reason: 'jira_unavailable', keys: [], statuses: {} },
     };
   }
+  if (method === 'GET' && pathname === '/api/claude/acp/agents')
+    return {
+      json: {
+        ok: true,
+        defaultAgent: claude.acp?.defaultAgent ?? 'claude',
+        agents: structuredClone(claude.acp?.agents ?? []),
+      },
+    };
   if (method === 'GET' && pathname === '/api/claude/tickets')
     return {
       json: {
@@ -2199,6 +2220,7 @@ function claudeResponse(url, method, { claude, devtools }, body) {
         lastActive: structuredClone(claude.lastActive),
         chats: structuredClone(claude.chats),
         sessionIds: structuredClone(claude.sessionIds),
+        ...(claude.acpSessions?.length && { acpSessions: structuredClone(claude.acpSessions) }),
       },
     };
   if (method !== 'POST') return null;
@@ -2209,6 +2231,16 @@ function claudeResponse(url, method, { claude, devtools }, body) {
   if (pathname === '/api/claude/chat/send') {
     const session = body?.session ?? CHAT_SESSION_ID;
     const now = new Date().toISOString();
+    const agentMeta =
+      body?.agent || body?.command
+        ? {
+            agent: body.agent ?? 'custom',
+            label:
+              claude.acp?.agents?.find((item) => item.id === body.agent)?.label ??
+              (body.agent === 'custom' ? 'Custom command' : body.agent),
+            command: body.command ?? '',
+          }
+        : null;
     const chat = body?.session
       ? null
       : {
@@ -2220,12 +2252,40 @@ function claudeResponse(url, method, { claude, devtools }, body) {
           createdAt: now,
           lastActiveAt: now,
           goTo: null,
+          ...(agentMeta && { acp: agentMeta }),
         };
     if (chat) claude.chats.push(chat);
     return { json: { ok: true, session, chat } };
   }
   if (pathname === '/api/claude/chat/stop') return { json: { ok: true } };
-  if (pathname === '/api/claude/stop') return { json: { ok: true } };
+  if (pathname === '/api/claude/acp/prompt') {
+    const queued = claude.acp?.responses?.shift();
+    if (queued) return typeof queued === 'function' ? queued(body) : queued;
+    const agent = body?.agent ?? 'claude';
+    const command = body?.command ?? 'claude-agent-acp';
+    const sessionId = body?.sessionId ?? `acp-sess-${claude.acp.nextSessionNum++}`;
+    return {
+      json: {
+        ok: true,
+        agent,
+        command,
+        sessionId,
+        resumed: Boolean(body?.sessionId),
+        text: `ACP (${agent}): ${body?.prompt ?? ''}`,
+        truncated: false,
+        stopReason: 'end_turn',
+      },
+    };
+  }
+  if (pathname === '/api/claude/acp/cancel') {
+    if (claude.acp?.cancelResponse) return claude.acp.cancelResponse;
+    return { json: { ok: true } };
+  }
+  if (pathname === '/api/claude/stop') {
+    const acpSession = claude.acpSessions?.find((item) => item.sessionId === body?.session);
+    if (acpSession) acpSession.state = 'failed';
+    return { json: { ok: true } };
+  }
   if (pathname === '/api/claude/launch' && body?.phase === 'pr-review-transact') {
     const current = claude.tickets[body.key] ?? claudeEntry('none', null, { phase: null });
     if (current.blocks.review) return claudeFailure(409, 'CLAUDE_REFUSED', [current.blocks.review]);

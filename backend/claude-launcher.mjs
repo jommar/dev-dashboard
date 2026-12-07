@@ -16,6 +16,7 @@ import fsDefault from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DASHBOARD_DIR } from './config.mjs';
+import { resolveAcpAgent } from './acp-agents.mjs';
 import { newestEntries, writeFileAtomic } from './credentials.mjs';
 import { defaultHarness, harnessIdOf, harnessStamp } from './harness/index.mjs';
 import { settleSession } from './harness/session-entry.mjs';
@@ -166,6 +167,8 @@ export const failed = (reason) =>
 export function createClaudeLauncher({
   claudeSessions,
   harness = defaultHarness(),
+  acpWorkflow = null,
+  isExternalHeld = () => false,
   stateDir = CLAUDE_STATE_DIR,
   home = os.homedir(),
   fs = fsDefault,
@@ -292,12 +295,53 @@ export function createClaudeLauncher({
         now: now(),
         planPresent: status?.[INVESTIGATE] === true && planExists(key),
         recovered,
-        held: claudeSessions.isHeld,
+        held: (id) =>
+          claudeSessions.isHeld(id) || Boolean(acpWorkflow?.isHeld(id)) || isExternalHeld(id),
         commands: harness.commands,
         harnessId: harness.id,
       }),
     );
   }
+
+  function allTicketLaunches(keys = ticketKeys()) {
+    const launches = new Map();
+    for (const key of keys) {
+      const value = readObject(launchPath(key)).value;
+      if (value) launches.set(key, value);
+    }
+    return launches;
+  }
+
+  function mergeEntries(cliEntries, acpEntries) {
+    const combined = !acpEntries.length
+      ? cliEntries
+      : !cliEntries
+        ? acpEntries
+        : (() => {
+            const acpById = new Map(acpEntries.map((entry) => [entry.sessionId, entry]));
+            return [...cliEntries.filter((entry) => !acpById.has(entry.sessionId)), ...acpEntries];
+          })();
+    if (!combined) return combined;
+    return combined.map((entry) =>
+      isExternalHeld(entry.sessionId) ? { ...entry, state: 'working', status: 'busy' } : entry,
+    );
+  }
+
+  const makeOnFinish = (key, phase, launchedAt) => (finish) =>
+    withTicketLock(key, () => {
+      const current = readObject(launchPath(key)).value;
+      const rec = current?.[phase];
+      if (!rec || rec.acpSessionId !== finish.sessionId || rec.launchedAt !== launchedAt) return;
+      writeJson(launchPath(key), {
+        ...current,
+        [phase]: {
+          ...rec,
+          acpState: finish.state,
+          acpStopReason: finish.stopReason ?? null,
+          acpFinishedAt: finish.finishedAt,
+        },
+      });
+    });
 
   // One launch or answer at a time per ticket, so their reads and writes never interleave.
   function withTicketLock(key, task) {
@@ -312,7 +356,11 @@ export function createClaudeLauncher({
 
   // A decision to write rests on a listing read now; without one the launcher fails closed.
   async function freshListing() {
-    const entries = await claudeSessions.entries({ fresh: true });
+    let entries = await claudeSessions.entries({ fresh: true });
+    if (acpWorkflow) {
+      const acpEntries = acpWorkflow.entries(allTicketLaunches());
+      entries = entries ? mergeEntries(entries, acpEntries) : acpEntries;
+    }
     if (!entries) throw failed('listing_unavailable');
     return entries;
   }
@@ -354,7 +402,7 @@ export function createClaudeLauncher({
       throw refused('harness_unsupported');
   }
 
-  async function launchLocked(key, phase, pr, browserId) {
+  async function launchLocked(key, phase, pr, browserId, agent, command) {
     // The tool limits of a spec review are the harness's to enforce, so one without them cannot run it.
     if (phase === SPEC_REVIEW && !harness.limits) throw refused('harness_unsupported');
     const entries = await freshListing();
@@ -391,12 +439,19 @@ export function createClaudeLauncher({
         }
       : promptValues(key, phase);
 
+    const resolvedAcp = acpWorkflow ? resolveAcpAgent({ agent, command }, { fs }) : null;
     const name = sessionName(key, phase);
     const record = {
       name,
       launchedAt: now(),
       id: null,
       ...harnessStamp(harness),
+      ...(resolvedAcp && {
+        acpAgent: resolvedAcp.agent,
+        acpLabel: resolvedAcp.label,
+        acpCommand: resolvedAcp.displayCommand,
+        acpState: 'working',
+      }),
       ...(phase === E2E && { browserId }),
     };
     if (phase === IMPLEMENT) {
@@ -433,14 +488,29 @@ export function createClaudeLauncher({
     try {
       writeJson(launchPath(key), nextLaunch);
       if (isWorkflow) writeJson(statusPath(key), nextStatus);
-      result = await claudeSessions.launch({
-        name,
-        prompt: fill(template, values),
-        cwd: launchDirectory,
-        // Independent actions get no access to the workflow state folder.
-        ...(isWorkflow && { addDir: stateDir }),
-        ...(phase === SPEC_REVIEW && harness.limits.specReview({ launchDirectory })),
-      });
+      if (acpWorkflow) {
+        result = await acpWorkflow.launch({
+          key,
+          phase,
+          name,
+          prompt: fill(template, values),
+          cwd: launchDirectory,
+          agent: resolvedAcp.agent,
+          command: resolvedAcp.displayCommand,
+          ...(isWorkflow && { allowedWritePaths: [statusPath(key)], addDir: stateDir }),
+          ...(phase === SPEC_REVIEW && { limits: harness.limits.specReview({ launchDirectory }) }),
+          onFinish: makeOnFinish(key, phase, record.launchedAt),
+        });
+      } else {
+        result = await claudeSessions.launch({
+          name,
+          prompt: fill(template, values),
+          cwd: launchDirectory,
+          // Independent actions get no access to the workflow state folder.
+          ...(isWorkflow && { addDir: stateDir }),
+          ...(phase === SPEC_REVIEW && harness.limits.specReview({ launchDirectory })),
+        });
+      }
     } catch (error) {
       rollback();
       throw error;
@@ -451,6 +521,16 @@ export function createClaudeLauncher({
       throw failed(result.reason);
     }
 
+    if (acpWorkflow) {
+      const id = result.id ?? null;
+      writeJson(launchPath(key), {
+        ...nextLaunch,
+        [phase]: { ...record, id, acpSessionId: result.sessionId },
+      });
+      const listing = await freshListing();
+      return { ok: true, key, phase, name, id, ticket: ticketEntry(key, listing) };
+    }
+
     const listing = await claudeSessions.entries({ fresh: true });
     const found = startedSession(listing, result.id, record)?.id;
     const id = isShortId(found) ? found : null;
@@ -458,7 +538,13 @@ export function createClaudeLauncher({
     return { ok: true, key, phase, name, id, ticket: ticketEntry(key, listing) };
   }
 
-  async function launch({ key, phase, pr, browserId }) {
+  function validateAcpOverride(agent, command) {
+    if (agent === undefined && command === undefined) return;
+    if (!acpWorkflow) throw refused('harness_unsupported');
+    resolveAcpAgent({ agent, command }, { fs });
+  }
+
+  async function launch({ key, phase, pr, browserId, agent, command }) {
     if (
       !isTicketKey(key) ||
       ![...PHASES, GROOM, REVIEW, SPEC_REVIEW, E2E, REVIEW_REQUEST].includes(phase)
@@ -468,14 +554,15 @@ export function createClaudeLauncher({
       throw invalid('INVALID_TICKET', 'Invalid pull request number.');
     if (phase === E2E && !(typeof browserId === 'string' && BROWSER_ID.test(browserId)))
       throw invalid('INVALID_TICKET', 'Invalid browser.');
-    return withTicketLock(key, () => launchLocked(key, phase, pr, browserId));
+    validateAcpOverride(agent, command);
+    return withTicketLock(key, () => launchLocked(key, phase, pr, browserId, agent, command));
   }
 
   // Asks the ticket's existing review session to review the linked PRs again. It needs a review
   // session that exists and is idle (`rereviewBlock`), is independent of the workflow, and has no
   // status file, so nothing is written before the resume. The time is recorded on the review record
   // only once the message was delivered.
-  async function rereviewLocked(key) {
+  async function rereviewLocked(key, { agent, command } = {}) {
     const entries = await freshListing();
     const launched = readObject(launchPath(key));
     requireOwnHarness(launched.value, [REVIEW]);
@@ -485,29 +572,39 @@ export function createClaudeLauncher({
 
     const template = promptTemplate('rereview');
     const result = template
-      ? await deliverToSession(key, record, fill(template, rereviewValues(key)))
+      ? await deliverToSession(key, record, fill(template, rereviewValues(key)), {
+          phase: REVIEW,
+          agent,
+          command,
+        })
       : sendFailed('prompt_unreadable');
     if (result.status === 'sent') {
+      const current = readObject(launchPath(key)).value ?? launched.value;
       writeJson(launchPath(key), {
-        ...launched.value,
-        [REVIEW]: { ...launched.value[REVIEW], rereview: { at: new Date(now()).toISOString() } },
+        ...current,
+        [REVIEW]: { ...current[REVIEW], rereview: { at: new Date(now()).toISOString() } },
       });
     }
     const listing =
-      result.status === 'sent' ? await claudeSessions.entries({ fresh: true }) : entries;
+      result.status === 'sent'
+        ? acpWorkflow
+          ? await freshListing()
+          : await claudeSessions.entries({ fresh: true })
+        : entries;
     return { ok: true, key, send: result, ticket: ticketEntry(key, listing) };
   }
 
-  async function rereview({ key }) {
+  async function rereview({ key, agent, command }) {
     if (!isTicketKey(key)) throw invalid('INVALID_TICKET', 'Invalid ticket.');
-    return withTicketLock(key, () => rereviewLocked(key));
+    validateAcpOverride(agent, command);
+    return withTicketLock(key, () => rereviewLocked(key, { agent, command }));
   }
 
   // Asks the failed workflow session to carry on, in the same session that still holds its context.
   // `continueBlock` allows only a `failed` session that the fresh listing still shows. Nothing is
   // written before or after the send (no status.json or launch.json), so a failure leaves every
   // file as it was and the effect shows as `working` on the next listing.
-  async function continueLocked(key) {
+  async function continueLocked(key, { agent, command } = {}) {
     const entries = await freshListing();
     const launched = readObject(launchPath(key));
     requireOwnHarness(launched.value, PHASES);
@@ -518,16 +615,25 @@ export function createClaudeLauncher({
 
     const template = promptTemplate('continue');
     const result = template
-      ? await deliverToSession(key, record, fill(template, promptValues(key)))
+      ? await deliverToSession(key, record, fill(template, promptValues(key)), {
+          phase: record.phase,
+          agent,
+          command,
+        })
       : sendFailed('prompt_unreadable');
     const listing =
-      result.status === 'sent' ? await claudeSessions.entries({ fresh: true }) : entries;
+      result.status === 'sent'
+        ? acpWorkflow
+          ? await freshListing()
+          : await claudeSessions.entries({ fresh: true })
+        : entries;
     return { ok: true, key, send: result, ticket: ticketEntry(key, listing) };
   }
 
-  async function continueSession({ key }) {
+  async function continueSession({ key, agent, command }) {
     if (!isTicketKey(key)) throw invalid('INVALID_TICKET', 'Invalid ticket.');
-    return withTicketLock(key, () => continueLocked(key));
+    validateAcpOverride(agent, command);
+    return withTicketLock(key, () => continueLocked(key, { agent, command }));
   }
 
   // The body's [id, text] pairs: a plain object of at most 20 entries, each a question id and a
@@ -563,8 +669,58 @@ export function createClaudeLauncher({
     key,
     record,
     notice,
-    { beforeResume = () => {}, onFailure = () => {} } = {},
+    { beforeResume = () => {}, onFailure = () => {}, phase, agent, command } = {},
   ) {
+    if (acpWorkflow && record?.acpSessionId) {
+      if (acpWorkflow.isHeld(record.acpSessionId) || isExternalHeld(record.acpSessionId)) {
+        logClaudeFailure(log, {
+          step: 'wait',
+          reason: 'live_at_resume',
+          session: record.id,
+          ticket: key,
+        });
+        return sendFailed('live_at_resume');
+      }
+      const resolved = resolveAcpAgent(
+        {
+          agent: agent ?? record.acpAgent ?? undefined,
+          command: command ?? record.acpCommand ?? undefined,
+        },
+        { fs },
+      );
+      beforeResume();
+      const isWorkflow = PHASES.includes(phase);
+      const result = await acpWorkflow.resume({
+        sessionId: record.acpSessionId,
+        notice,
+        ticket: key,
+        phase,
+        cwd: launchDirectory,
+        agent: resolved.agent,
+        command: resolved.displayCommand,
+        ...(isWorkflow && { allowedWritePaths: [statusPath(key)], addDir: stateDir }),
+        onFinish: makeOnFinish(key, phase, record.launchedAt),
+      });
+      if (result.status !== 'delivered') {
+        onFailure();
+        return sendFailed(result.reason ?? 'resume_failed');
+      }
+      const currentLaunch = readObject(launchPath(key)).value;
+      if (currentLaunch?.[phase]) {
+        const nextRec = {
+          ...currentLaunch[phase],
+          acpAgent: result.agent ?? resolved.agent,
+          acpLabel: result.label ?? resolved.label,
+          acpCommand: result.command ?? resolved.displayCommand,
+          acpState: 'working',
+        };
+        delete nextRec.acpStopReason;
+        delete nextRec.acpFinishedAt;
+        writeJson(launchPath(key), { ...currentLaunch, [phase]: nextRec });
+      }
+      return { status: 'sent' };
+    }
+
     // The session as last listed, for the log line of a failure.
     let seen = null;
     const observe = async () => {
@@ -604,7 +760,7 @@ export function createClaudeLauncher({
 
   // Each lane's saved answers go to its own session, and `sent` is stamped only after that resume
   // delivered. Only the planning send mutates status (resets `done`, withdraws a revised approval).
-  async function sendAnswers(key, { resend = false } = {}) {
+  async function sendAnswers(key, { resend = false, agent, command } = {}) {
     const status = readObject(statusPath(key)).value;
     const launched = readObject(launchPath(key)).value;
     const records = readLaunch(launched);
@@ -653,6 +809,9 @@ export function createClaudeLauncher({
         CHANGE: resend && isPlanning ? 'answers (sent again)' : change,
       });
       const result = await deliverToSession(key, lane.record, notice, {
+        phase: lane.phase,
+        agent,
+        command,
         ...(isPlanning && { beforeResume: () => writeJson(statusPath(key), nextStatus) }),
       });
       // A failed lane keeps its saved answers (and no `sent`), so the next save retries it.
@@ -660,10 +819,11 @@ export function createClaudeLauncher({
         failure ??= result;
         continue;
       }
+      const currentLaunch = readObject(launchPath(key)).value ?? nextLaunch;
       const sent = { at: new Date(now()).toISOString(), answers: lane.plan.hashes };
-      const next = { ...nextLaunch[lane.phase], sent };
+      const next = { ...currentLaunch[lane.phase], sent };
       if (isPlanning && revised) delete next.approved;
-      nextLaunch = { ...nextLaunch, [lane.phase]: next };
+      nextLaunch = { ...currentLaunch, [lane.phase]: next };
       writeJson(launchPath(key), nextLaunch);
     }
     return failure ?? { status: 'sent' };
@@ -673,7 +833,7 @@ export function createClaudeLauncher({
   // is ready and marked done, so the gate is `approveBlock`. The approved flag goes into status.json
   // with the reset `done`, just before the resume (the session is not working then, which keeps the
   // file single-writer), and the file is put back as it was if the resume did not deliver.
-  async function approveLocked(key) {
+  async function approveLocked(key, { agent, command } = {}) {
     const entries = await freshListing();
     const launched = readObject(launchPath(key));
     requireOwnHarness(launched.value, PHASES);
@@ -686,6 +846,9 @@ export function createClaudeLauncher({
     const template = promptTemplate('approve');
     const result = template
       ? await deliverToSession(key, record, fill(template, promptValues(key)), {
+          phase: INVESTIGATE,
+          agent,
+          command,
           beforeResume: () =>
             writeJson(statusPath(key), { ...status.value, done: false, approved: true }),
           // Nothing was delivered: the file goes back as it was, never left saying approved.
@@ -693,18 +856,23 @@ export function createClaudeLauncher({
         })
       : sendFailed('prompt_unreadable');
     if (result.status === 'sent') {
+      const current = readObject(launchPath(key)).value ?? launched.value;
       const approved = { at: new Date(now()).toISOString() };
       writeJson(launchPath(key), {
-        ...launched.value,
-        [INVESTIGATE]: { ...launched.value[INVESTIGATE], approved },
+        ...current,
+        [INVESTIGATE]: { ...current[INVESTIGATE], approved },
       });
     }
     const listing =
-      result.status === 'sent' ? await claudeSessions.entries({ fresh: true }) : entries;
+      result.status === 'sent'
+        ? acpWorkflow
+          ? await freshListing()
+          : await claudeSessions.entries({ fresh: true })
+        : entries;
     return { ok: true, key, send: result, ticket: ticketEntry(key, listing) };
   }
 
-  async function answerLocked(key, pairs, resend) {
+  async function answerLocked(key, pairs, resend, { agent, command } = {}) {
     const entries = await freshListing();
     const launched = readObject(launchPath(key));
     requireOwnHarness(launched.value, PHASES);
@@ -749,23 +917,29 @@ export function createClaudeLauncher({
         next[phase] = { ...launched.value[phase], answered: answered.get(phase) };
       writeJson(launchPath(key), next);
     }
-    const send = await sendAnswers(key, { resend });
+    const send = await sendAnswers(key, { resend, agent, command });
     // A delivered send has the session working again, which the first listing cannot show.
     const listing =
-      send.status === 'sent' ? await claudeSessions.entries({ fresh: true }) : entries;
+      send.status === 'sent'
+        ? acpWorkflow
+          ? await freshListing()
+          : await claudeSessions.entries({ fresh: true })
+        : entries;
     return { ok: true, key, send, ticket: ticketEntry(key, listing) };
   }
 
   // `resend` asks for the saved answers to go again even when they match the last send.
-  async function answer({ key, answers, resend = false }) {
+  async function answer({ key, answers, resend = false, agent, command }) {
     if (!isTicketKey(key)) throw invalid('INVALID_TICKET', 'Invalid ticket.');
     const pairs = readAnswers(answers);
-    return withTicketLock(key, () => answerLocked(key, pairs, resend === true));
+    validateAcpOverride(agent, command);
+    return withTicketLock(key, () => answerLocked(key, pairs, resend === true, { agent, command }));
   }
 
-  async function approve({ key }) {
+  async function approve({ key, agent, command }) {
     if (!isTicketKey(key)) throw invalid('INVALID_TICKET', 'Invalid ticket.');
-    return withTicketLock(key, () => approveLocked(key));
+    validateAcpOverride(agent, command);
+    return withTicketLock(key, () => approveLocked(key, { agent, command }));
   }
 
   // The launch.json and e2e record of a ticket whose finished e2e session still has its browser to
@@ -811,7 +985,8 @@ export function createClaudeLauncher({
           readObject(launchPath(key)).value ?? null,
           entries,
           recovered,
-          claudeSessions.isHeld,
+          (id) =>
+            claudeSessions.isHeld(id) || Boolean(acpWorkflow?.isHeld(id)) || isExternalHeld(id),
         ),
       ]),
     );
@@ -837,7 +1012,12 @@ export function createClaudeLauncher({
       for (const session of Object.values(phases))
         if (session) sessions.set(session.sessionId, session);
     if (!sessions.size) return {};
-    const times = await claudeSessions.lastActive([...sessions.values()]);
+    const allSessions = [...sessions.values()];
+    const times = await claudeSessions.lastActive(allSessions);
+    if (acpWorkflow) {
+      const acpTimes = await acpWorkflow.lastActive(allSessions);
+      for (const [id, ts] of acpTimes) times.set(id, ts);
+    }
     const lastActive = {};
     for (const [key, phases] of sessionsOf) {
       const iso = {};
@@ -860,7 +1040,12 @@ export function createClaudeLauncher({
     for (const key of keys) {
       const launch = readObject(launchPath(key)).value ?? null;
       for (const record of Object.values(phaseRecords(launch)))
-        if (record?.id && !resolveSession(entries, record) && isStale(record.id))
+        if (
+          record?.id &&
+          !record.acpSessionId &&
+          !resolveSession(entries, record) &&
+          isStale(record.id)
+        )
           missing.add(record.id);
     }
     if (!missing.size) return;
@@ -881,7 +1066,7 @@ export function createClaudeLauncher({
       const short = sessionId.slice(0, 8);
       for (const key of ticketKeys())
         for (const record of Object.values(phaseRecords(readObject(launchPath(key)).value ?? null)))
-          if (record?.id === short) return record.name;
+          if (record?.acpSessionId === sessionId || record?.id === short) return record.name;
       return null;
     } catch {
       return null;
@@ -892,8 +1077,12 @@ export function createClaudeLauncher({
   // place a finished e2e session is seen, so its browser is stopped here; that never fails the list.
   async function list() {
     const keys = ticketKeys();
-    const entries = keys.length ? await claudeSessions.entries() : [];
+    let entries = keys.length ? await claudeSessions.entries() : [];
     if (entries) await recoverOrphans(keys, entries);
+    if (acpWorkflow && keys.length) {
+      const acpEntries = acpWorkflow.entries(allTicketLaunches(keys));
+      entries = entries ? mergeEntries(entries, acpEntries) : acpEntries;
+    }
     const stopping = keys.filter((key) => e2eBrowserToStop(key, entries));
     const settled = await Promise.allSettled(stopping.map((key) => stopE2eBrowser(key, entries)));
     settled.forEach((result, index) => {

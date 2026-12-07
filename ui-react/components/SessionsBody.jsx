@@ -18,11 +18,12 @@ const activityTitle = (iso, quiet) =>
     quiet ? ` · working but quiet for ${QUIET_WORKING_MS / 60_000}+ min` : ''
   }`;
 
-// Why a row has no Copy command, in words: a working chat has no command yet.
-const copyReason = ({ phase, state }) =>
-  phase === 'chat' && state === 'working'
-    ? 'Working: no resume command yet'
-    : 'No resume command available';
+// Why a row has no Copy command, in words: a working chat has no command yet, and ACP sessions run via ACP.
+const copyReason = ({ phase, state, acp }) => {
+  if (phase === 'chat' && state === 'working') return 'Working: no resume command yet';
+  if (acp?.label) return `Runs via ACP (${acp.label}) — open to continue`;
+  return 'No resume command available';
+};
 
 // A slot with nothing to offer: dimmed and aria-disabled, but still focusable so its tooltip, and its
 // name, say why. It is not a link or a button element and does nothing when activated.
@@ -62,7 +63,7 @@ const STOP_LABEL = {
 // The line under a working session that has gone quiet: the CLI can keep a finished turn labelled
 // working, which locks the session's questions, so Stop ends the process (it can be resumed and answered
 // afterwards). Two presses: the first asks, the second stops. A refusal replaces the hint with its words.
-function StuckLine({ session, what, testId, onStop }) {
+function StuckLine({ session, what, testId, activeAcp, onStop }) {
   const [step, setStep] = useState('ready');
   const [note, setNote] = useState('');
   useEffect(() => {
@@ -89,7 +90,7 @@ function StuckLine({ session, what, testId, onStop }) {
   return (
     <div className="sessions-row-stuck" data-failed={Boolean(note) || undefined}>
       <span role={note ? 'status' : undefined} data-testid={`${testId}-note`}>
-        {note || 'Working, but quiet for a while.'}
+        {note || (activeAcp ? 'ACP turn is running.' : 'Working, but quiet for a while.')}
       </span>
       <Button
         className="subtle sessions-row-stop"
@@ -106,8 +107,21 @@ function StuckLine({ session, what, testId, onStop }) {
 }
 
 function Row({ row, now, outcome, usage, usageAppUrl, onOpen, onCopy, onStop, onClose }) {
-  const { key, ticket, phase, state, goTo, lastActiveAt, session, mark, detail, copyWord, meta } =
-    row;
+  const {
+    key,
+    ticket,
+    phase,
+    state,
+    goTo,
+    lastActiveAt,
+    session,
+    mark,
+    detail,
+    copyWord,
+    meta,
+    acp,
+    ticketless,
+  } = row;
   const phaseWords = row.words;
   // A standalone chat has no ticket; its title is what names it.
   const name = row.title ?? ticket;
@@ -129,7 +143,7 @@ function Row({ row, now, outcome, usage, usageAppUrl, onOpen, onCopy, onStop, on
         data-testid={`sessions-open-${key}`}
         aria-label={`Open ${what}`}
         aria-describedby={described || undefined}
-        aria-haspopup={phase === 'chat' ? undefined : 'dialog'}
+        aria-haspopup={phase === 'chat' || ticketless ? undefined : 'dialog'}
         onClick={() => onOpen(ticket, phase)}
       >
         <span className="sessions-row-mark" data-state={state}>
@@ -148,6 +162,11 @@ function Row({ row, now, outcome, usage, usageAppUrl, onOpen, onCopy, onStop, on
           </DashboardTooltip>
         )}
         <span className="sessions-row-ticket">{name}</span>
+        {acp?.label && (
+          <span className="sessions-row-agent" data-testid={`sessions-agent-${key}`}>
+            {acp.label}
+          </span>
+        )}
         <span className="sessions-row-detail">{detail}</span>
       </button>
       {tokens &&
@@ -180,7 +199,7 @@ function Row({ row, now, outcome, usage, usageAppUrl, onOpen, onCopy, onStop, on
           <RelativeTime iso={lastActiveAt} now={now} title={activityTitle(lastActiveAt, quiet)} />
         </span>
       )}
-      {session ? (
+      {session && phase !== 'acp' ? (
         <DashboardTooltip title="Chat" placement="left">
           <a
             className="sessions-row-chat"
@@ -197,7 +216,11 @@ function Row({ row, now, outcome, usage, usageAppUrl, onOpen, onCopy, onStop, on
           slot="chat"
           testId={`sessions-chat-off-${key}`}
           label={chatLabel}
-          reason="No session to chat with"
+          reason={
+            phase === 'acp'
+              ? 'Direct ACP dialog session — open to continue'
+              : 'No session to chat with'
+          }
         />
       )}
       {goTo ? (
@@ -220,8 +243,14 @@ function Row({ row, now, outcome, usage, usageAppUrl, onOpen, onCopy, onStop, on
           reason={copyReason(row)}
         />
       )}
-      {session && phase !== 'chat' && quiet && (
-        <StuckLine session={session} what={what} testId={`sessions-stop-${key}`} onStop={onStop} />
+      {session && phase !== 'chat' && (quiet || (phase === 'acp' && state === 'working')) && (
+        <StuckLine
+          session={session}
+          what={what}
+          testId={`sessions-stop-${key}`}
+          activeAcp={phase === 'acp' && state === 'working' && !quiet}
+          onStop={onStop}
+        />
       )}
     </li>
   );

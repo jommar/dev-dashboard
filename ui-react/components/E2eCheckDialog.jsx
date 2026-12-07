@@ -14,6 +14,7 @@ import { ShowWindowToggle } from './ShowWindowToggle.jsx';
 import { DevtoolsViewer } from './DevtoolsViewer.jsx';
 import { launchDevtoolsBrowser, removeDevtoolsBrowser } from '../lib/api.js';
 import { DEFAULT_DEVTOOLS_URL } from '../../ui/devtools-defaults.js';
+import { acpOverrideOptions, getAcpPreference } from '../lib/acp-preference.js';
 
 const START_LABEL = "I've logged in, start check";
 const BROWSER_GONE = ['browser_not_found', 'browser_not_running'];
@@ -112,7 +113,7 @@ export function E2eCheckDialog({ ticketKey, start, onClose }) {
     setBusy(true);
     setError('');
     starting.current = true;
-    const result = await start(browser.id);
+    const result = await start(browser.id, acpOverrideOptions(getAcpPreference()));
     starting.current = false;
     setBusy(false);
     if (result.ok) {

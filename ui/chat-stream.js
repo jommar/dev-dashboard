@@ -8,12 +8,15 @@
 
 const KINDS = ['hello', 'item', 'delta', 'state'];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ACP_SESSION_ID = /^[A-Za-z0-9._-]{1,128}$/;
 
 // The Chat screen's address for a session, and the session an address names (null for none or junk).
 export const chatHref = (session) => `#/chat?session=${session}`;
 export const chatSessionFromQuery = (query) => {
   const session = new URLSearchParams(query).get('session');
-  return UUID.test(session ?? '') ? session : null;
+  if (!session) return null;
+  if (UUID.test(session)) return session;
+  return ACP_SESSION_ID.test(session) && !session.includes('..') ? session : null;
 };
 
 // The line the Chat head shows for a turn's `costUsd`, which the CLI reports as the session's total so

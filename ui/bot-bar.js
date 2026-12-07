@@ -64,6 +64,7 @@ export function botsFromTickets(response) {
         ? SESSIONS.flatMap(([phase, read]) => {
             const session = read(entry);
             const state = BOT_STATES[session?.state];
+            const acp = entry.acp?.[phase];
             return state
               ? [
                   {
@@ -74,6 +75,7 @@ export function botsFromTickets(response) {
                     reason: session.reason ?? null,
                     // A done e2e or groom session's outcome, only when it is one of the known values.
                     ...(verdictWord(session.verdict) && { verdict: session.verdict }),
+                    ...(acp && typeof acp === 'object' && (acp.agent || acp.label) && { acp }),
                   },
                 ]
               : [];
@@ -111,9 +113,63 @@ export function botsFromChats(chats, now) {
             session: chat.id,
             goTo: chat.goTo ?? null,
             lastActiveAt: chat.lastActiveAt,
+            ...(chat.acp &&
+              typeof chat.acp === 'object' &&
+              (chat.acp.agent || chat.acp.label) && { acp: chat.acp }),
           },
         ]
       : [];
+  });
+}
+
+function readAcpMeta(entry) {
+  if (entry?.acp && typeof entry.acp === 'object' && (entry.acp.agent || entry.acp.label)) {
+    return entry.acp;
+  }
+  if (entry?.agent || entry?.label || entry?.command) {
+    return {
+      ...(entry.agent && { agent: entry.agent }),
+      ...(entry.label && { label: entry.label }),
+      ...(entry.command && { command: entry.command }),
+    };
+  }
+  return null;
+}
+
+function normalizeIsoTime(at) {
+  if (typeof at === 'string' && Number.isFinite(Date.parse(at))) return at;
+  if (typeof at === 'number' && Number.isFinite(at)) {
+    const date = new Date(at);
+    if (Number.isFinite(date.getTime())) return date.toISOString();
+  }
+  return null;
+}
+
+export function botsFromAcpSessions(acpSessions, now = Date.now()) {
+  if (!Array.isArray(acpSessions)) return [];
+  return acpSessions.flatMap((entry) => {
+    const state = BOT_STATES[entry?.state];
+    if (!state || typeof entry?.sessionId !== 'string' || !entry.sessionId) return [];
+    const ticketScoped = typeof entry.key === 'string' && entry.key !== '';
+    const lastActiveAt = normalizeIsoTime(entry.lastActiveAt);
+    if (!ticketScoped && state !== 'working' && lastActiveAt && Number.isFinite(now)) {
+      if (now - Date.parse(lastActiveAt) > CHAT_RECENT_MS) return [];
+    }
+    const acp = readAcpMeta(entry);
+    return [
+      {
+        key: botKey(ticketScoped ? entry.key : entry.sessionId, 'acp'),
+        ticket: ticketScoped ? entry.key : `acp-${entry.sessionId.slice(0, 8)}`,
+        phase: 'acp',
+        state,
+        reason: null,
+        session: entry.sessionId,
+        goTo: null,
+        lastActiveAt,
+        ...(!ticketScoped && { ticketless: true }),
+        ...(acp && { acp }),
+      },
+    ];
   });
 }
 
@@ -652,10 +708,12 @@ export function sessionGroups(bots, response, lastActive = {}) {
   const rows = bots.map((bot) => {
     const goTo = 'goTo' in bot ? bot.goTo : tickets[bot.ticket]?.goTo?.[bot.phase];
     const at = 'lastActiveAt' in bot ? bot.lastActiveAt : lastActive?.[bot.ticket]?.[bot.phase];
+    const acp = bot.acp ?? tickets[bot.ticket]?.acp?.[bot.phase];
     return {
       ...bot,
       goTo: typeof goTo?.command === 'string' ? goTo : null,
-      lastActiveAt: typeof at === 'string' && Number.isFinite(Date.parse(at)) ? at : null,
+      lastActiveAt: normalizeIsoTime(at),
+      ...(acp && { acp }),
     };
   });
   return SESSION_GROUPS.map((group) => ({

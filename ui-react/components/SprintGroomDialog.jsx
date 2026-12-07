@@ -5,6 +5,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { groomOutcome } from '../../ui/sprint-attention.js';
 import { useBackdropClose, useModalDialog } from '../hooks/useModalDialog.js';
 import { Button } from './Primitives.jsx';
+import { acpOverrideOptions, getAcpPreference } from '../lib/acp-preference.js';
 
 const NOT_STARTED = { outcome: 'not-started', words: 'Not started' };
 
@@ -46,12 +47,13 @@ export function SprintGroomDialog({ tickets, launch, onClose }) {
     };
     // A confirmed batch goes on after the dialog closes with the tab, so no checked ticket is dropped.
     let stopped = false;
+    const acpOpts = acpOverrideOptions(getAcpPreference());
     for (const key of keys) {
       if (stopped) {
         show(key, NOT_STARTED);
         continue;
       }
-      const outcome = groomOutcome(await launch(key, 'groom'));
+      const outcome = groomOutcome(await launch(key, 'groom', acpOpts));
       show(key, outcome);
       stopped = outcome.stop;
     }

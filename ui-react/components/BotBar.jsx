@@ -60,6 +60,7 @@ import {
   calloutText,
   botPose,
   collapseZones,
+  botsFromAcpSessions,
   botsFromChats,
   botsFromTickets,
   dismissBot,
@@ -154,6 +155,8 @@ const Bot = memo(function Bot({
   state,
   reason,
   verdict,
+  acp,
+  ticketless,
   fading,
   rest,
   layer,
@@ -166,10 +169,12 @@ const Bot = memo(function Bot({
   const mascot = mascotFor(botKey);
   const roam = roamFor(botKey);
   const pose = botPose(state, roam);
-  const label = `${title ?? `${ticket} ${phase}`}: ${BOT_STATE_WORDS[state]}`;
+  const baseName = title ?? `${ticket} ${phase}`;
+  const label = `${baseName}${acp?.label ? ` (${acp.label})` : ''}: ${BOT_STATE_WORDS[state]}`;
   // The popup adds the reason, unless it only repeats the state word (a running session reads "working").
   const reasonPhrase = claudePhrase({ state, reason });
-  const detail = reasonPhrase === BOT_STATE_WORDS[state] ? label : `${label} · ${reasonPhrase}`;
+  const baseDetail = reasonPhrase === BOT_STATE_WORDS[state] ? label : `${label} · ${reasonPhrase}`;
+  const detail = acp?.label ? `${baseDetail} · ${acp.label}` : baseDetail;
   const { Component } = mascot;
   return (
     <div
@@ -205,9 +210,10 @@ const Bot = memo(function Bot({
             data-testid={`bot-bar-bot-${ticket}-${phase}`}
             data-state={state}
             data-phase={phase}
+            data-agent={acp?.agent || undefined}
             data-mascot={mascot.id}
             aria-label={label}
-            aria-haspopup={phase === 'chat' ? undefined : 'dialog'}
+            aria-haspopup={phase === 'chat' || ticketless ? undefined : 'dialog'}
             onMouseEnter={() => onAttend(botKey)}
             onFocus={() => onAttend(botKey)}
             onClick={() => {
@@ -267,17 +273,23 @@ export function BotBar() {
   // The opt-in desktop notification: only while it is on and permitted does the bar keep polling a hidden page.
   const notify = useNotifyPreference();
   const claude = useClaudeTickets({ active: true, source: 'bot-bar', whileHidden: notify.active });
+  const acpBots = useMemo(
+    () => botsFromAcpSessions(claude.acpSessions, Date.now()),
+    [claude.acpSessions],
+  );
+  const ticketAcpBots = useMemo(() => acpBots.filter((bot) => !bot.ticketless), [acpBots]);
+  const ticketlessAcpBots = useMemo(() => acpBots.filter((bot) => bot.ticketless), [acpBots]);
   // Sessions that qualify by phase and state, then only the tickets Jira places in an active sprint.
   const sessions = useMemo(
-    () => withSessions(botsFromTickets(claude.byTicket), claude.sessionIds),
-    [claude.byTicket, claude.sessionIds],
+    () => [...withSessions(botsFromTickets(claude.byTicket), claude.sessionIds), ...ticketAcpBots],
+    [claude.byTicket, claude.sessionIds, ticketAcpBots],
   );
   const ticketKeys = useMemo(() => [...new Set(sessions.map(({ ticket }) => ticket))], [sessions]);
   const sprint = useActiveSprintKeys(ticketKeys);
   const chatBots = useMemo(() => botsFromChats(claude.chats, Date.now()), [claude.chats]);
   const bots = useMemo(
-    () => [...inActiveSprint(sessions, sprint?.keys), ...chatBots],
-    [sessions, sprint, chatBots],
+    () => [...inActiveSprint(sessions, sprint?.keys), ...chatBots, ...ticketlessAcpBots],
+    [sessions, sprint, chatBots, ticketlessAcpBots],
   );
   // A done implement bot whose ticket is still open in Jira stays until the ticket reaches a
   // done-kind status; its status map is part of the same sprint answer.
@@ -337,8 +349,13 @@ export function BotBar() {
   const openBot = useCallback(
     (ticket, phase) => {
       const chat = phase === 'chat' && chatBots.find((bot) => bot.ticket === ticket);
+      const ticketlessAcp =
+        phase === 'acp' && ticketlessAcpBots.find((bot) => bot.ticket === ticket);
       if (chat) {
         location.hash = chatHref(chat.session);
+        setActiveDrawer(null);
+      } else if (ticketlessAcp) {
+        location.hash = '#/chat';
         setActiveDrawer(null);
       } else if (phase === 'review') setOpen({ ticket, phase });
       else {
@@ -347,7 +364,7 @@ export function BotBar() {
         loadClaudeDialog().then(show, show);
       }
     },
-    [chatBots],
+    [chatBots, ticketlessAcpBots],
   );
   // A notification for a session that needs the user, and the `(N)` in the tab title, from the same
   // changes that get bubbles; a click on the notification opens that session as a bot would.
@@ -430,6 +447,8 @@ export function BotBar() {
               state={bot.state}
               reason={bot.reason}
               verdict={bot.verdict}
+              acp={bot.acp}
+              ticketless={bot.ticketless}
               fading={bot.fading}
               rest={spots.get(bot.key)}
               layer={layers.get(bot.key)}

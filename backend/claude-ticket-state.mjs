@@ -6,6 +6,7 @@
 // reaches a command: a go-to command is built only from ids that pass a pattern.
 
 import { createHash } from 'node:crypto';
+import { isAcpSessionId } from './acp-client.mjs';
 import { isSessionId } from './slack-watch-store.mjs';
 import { defaultHarness, harnessIdOf } from './harness/index.mjs';
 
@@ -186,10 +187,20 @@ export function resendBlock(status, launch) {
 function readRecord(record) {
   if (!record || typeof record !== 'object') return null;
   if (!isText(record.name) || !Number.isFinite(record.launchedAt)) return null;
+  const hasAcp = isAcpSessionId(record.acpSessionId);
+  const shortAcpId =
+    hasAcp && isText(record.id) && /^[A-Za-z0-9._-]{1,16}$/.test(record.id) ? record.id : null;
   return {
     name: record.name,
     launchedAt: record.launchedAt,
-    id: isShortId(record.id) ? record.id : null,
+    id: isShortId(record.id) ? record.id : shortAcpId,
+    ...(hasAcp && { acpSessionId: record.acpSessionId }),
+    ...(isText(record.acpAgent) && { acpAgent: record.acpAgent }),
+    ...(isText(record.acpLabel) && { acpLabel: record.acpLabel }),
+    ...(isText(record.acpCommand) && { acpCommand: record.acpCommand }),
+    ...(isText(record.acpState) && { acpState: record.acpState }),
+    ...(isText(record.acpStopReason) && { acpStopReason: record.acpStopReason }),
+    ...(Number.isFinite(record.acpFinishedAt) && { acpFinishedAt: record.acpFinishedAt }),
   };
 }
 
@@ -248,7 +259,14 @@ export const currentRecord = (launch) =>
 // The listing entry that is the record's session: the one carrying its id when one is recorded,
 // otherwise a same-name entry that started at or after the launch (one started earlier is another
 // run). The newest wins. Returns null when none matches.
-export function resolveSession(entries, { name, launchedAt, id }) {
+export function resolveSession(entries, { name, launchedAt, id, acpSessionId }) {
+  if (isAcpSessionId(acpSessionId)) {
+    const acpMatches = entries.filter((entry) => entry.sessionId === acpSessionId);
+    return acpMatches.reduce(
+      (newest, entry) => (!newest || entry.startedAt > newest.startedAt ? entry : newest),
+      null,
+    );
+  }
   const matches = entries.filter((entry) =>
     id ? entry.id === id : entry.name === name && entry.startedAt >= launchedAt,
   );
@@ -259,8 +277,11 @@ export function resolveSession(entries, { name, launchedAt, id }) {
 }
 
 // A launch time far in the future (a forged or skewed file) is not a start in progress either.
-const isRunning = (session, { launchedAt }, now) =>
-  session ? session.state === 'working' : Math.abs(now - launchedAt) < START_WINDOW_MS;
+const isRunning = (session, { launchedAt, acpSessionId, acpState }, now) => {
+  if (session) return session.state === 'working';
+  if (acpSessionId || (acpState && acpState !== 'working')) return false;
+  return Math.abs(now - launchedAt) < START_WINDOW_MS;
+};
 
 // Whether the record's session works, or was launched too recently to be listed.
 export const sessionRunning = (entries, record, now) =>
@@ -302,6 +323,8 @@ function classify({ record, session, entries, now, flag, unanswered, planPresent
     return { state: 'working', reason: session ? 'running' : 'starting' };
   if (session?.state === 'blocked') return { state: 'waiting', reason: 'blocked' };
   if (unanswered > 0) return { state: 'waiting', reason: 'questions' };
+  if (record?.acpSessionId && (record.acpState === 'failed' || record.acpState === 'stopped'))
+    return { state: 'failed', reason: session ? 'ended_without_flag' : 'session_missing' };
   if (flag) {
     if (record.phase === INVESTIGATE) {
       if (!planPresent) return { state: 'failed', reason: 'plan_missing' };
@@ -325,8 +348,9 @@ export function resumeGoTo(commands, sessionId) {
 
 // How to join the session in a terminal, with the harness's `commands`. A live or blocked session is
 // attached by its short id; a finished one is resumed (see `resumeGoTo`).
-function goToFor(session, commands) {
+function goToFor(session, commands, record) {
   if (!session || !KNOWN_STATES.includes(session.state)) return null;
+  if (record?.acpSessionId || session.acp) return null;
   if (typeof session.pid === 'number' || session.state === 'blocked') {
     const command = isShortId(session.id) ? commands.attach(session.id) : null;
     return command === null ? null : { kind: 'attach', command };
@@ -399,7 +423,9 @@ function goToAll(launch, entries, recovered, held, commands, harnessId) {
       .filter(([phase]) => phase !== 'review' || hasReview)
       .map(([phase, session]) => [
         phase,
-        harnessIdOf(launch?.[LAUNCH_KEYS[phase]]) !== harnessId ? null : goToFor(session, commands),
+        harnessIdOf(launch?.[LAUNCH_KEYS[phase]]) !== harnessId
+          ? null
+          : goToFor(session, commands, launch?.[LAUNCH_KEYS[phase]]),
       ]),
   );
 }
@@ -421,6 +447,8 @@ export function sideActionState(record, entries, now, recovered = new Map(), hel
   if (isRunning(session, record, now))
     return { state: 'working', reason: session ? 'running' : 'starting' };
   if (!session) return { state: 'failed', reason: 'session_missing' };
+  if (record?.acpSessionId && (record.acpState === 'failed' || record.acpState === 'stopped'))
+    return { state: 'failed', reason: 'ended_without_flag' };
   return session.state === 'blocked'
     ? { state: 'waiting', reason: 'blocked' }
     : { state: 'done', reason: 'finished' };
@@ -543,6 +571,26 @@ export function deriveEntry({
     // the shape they had.
     ...(state === 'failed' && { continue: continueBlock({ state, session }) }),
   };
+  const recordsByPhase = phaseRecords(launch);
+  const acpSessions = {};
+  const acp = {};
+  for (const [phaseName, phaseRecord] of Object.entries(recordsByPhase)) {
+    if (!phaseRecord?.acpSessionId && !phaseRecord?.acpAgent) continue;
+    acpSessions[phaseName] = {
+      sessionId: phaseRecord.acpSessionId ?? null,
+      agent: phaseRecord.acpAgent ?? null,
+      label: phaseRecord.acpLabel ?? null,
+      command: phaseRecord.acpCommand ?? null,
+      state: phaseRecord.acpState ?? null,
+      ...(phaseRecord.acpStopReason !== undefined && { stopReason: phaseRecord.acpStopReason }),
+      ...(phaseRecord.acpFinishedAt !== undefined && { finishedAt: phaseRecord.acpFinishedAt }),
+    };
+    acp[phaseName] = {
+      agent: phaseRecord.acpAgent ?? null,
+      label: phaseRecord.acpLabel ?? null,
+      command: phaseRecord.acpCommand ?? null,
+    };
+  }
   return {
     phase: record?.phase ?? null,
     state,
@@ -560,5 +608,6 @@ export function deriveEntry({
     reviewRequest,
     blocks,
     goTo: goToAll(launch, entries, recovered, held, commands, harnessId),
+    ...(Object.keys(acpSessions).length > 0 && { acpSessions, acp }),
   };
 }

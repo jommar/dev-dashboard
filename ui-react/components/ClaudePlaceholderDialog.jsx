@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { Button } from './Primitives.jsx';
 import { DismissButton, StatePill, stampOf } from './ClaudeSteps.jsx';
 import { useHarness } from '../lib/harness-context.js';
+import { acpOverrideOptions, getAcpPreference } from '../lib/acp-preference.js';
 import { say } from '../../ui/harness.js';
 
 const REVIEW = 'pr-review-transact';
@@ -151,7 +152,10 @@ export function ClaudePlaceholderDialog({
     setBusyText(`Starting ${label.toLowerCase()}…`);
     setError('');
     setResultText('');
-    const result = await launch(ticketKey, spec ? SPEC_REVIEW : REVIEW, { pr: specNumber });
+    const result = await launch(ticketKey, spec ? SPEC_REVIEW : REVIEW, {
+      pr: specNumber,
+      ...acpOverrideOptions(getAcpPreference()),
+    });
     setBusy(false);
     if (!result.ok) {
       setError(
@@ -171,7 +175,7 @@ export function ClaudePlaceholderDialog({
     setBusyText('Sending re-review…');
     setError('');
     setResultText('');
-    const result = await rereview(ticketKey);
+    const result = await rereview(ticketKey, acpOverrideOptions(getAcpPreference()));
     setBusy(false);
     if (!result.ok) {
       setError(

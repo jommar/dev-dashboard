@@ -54,7 +54,10 @@ export function useChatSession({ active, session }) {
     };
   }, [active, session, attempt]);
 
-  const send = useCallback((message) => sendChat(message, session ?? undefined), [session]);
+  const send = useCallback(
+    (message, options) => sendChat(message, session ?? undefined, options),
+    [session],
+  );
   const stop = useCallback(() => stopChat(session), [session]);
   const refresh = useCallback(() => setAttempt((count) => count + 1), []);
   return { view, error, send, stop, refresh };

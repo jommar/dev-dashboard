@@ -55,5 +55,8 @@
         "brace-expansion": "5.0.12"
       }
     }
+  },
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "^0.115.0"
   }
 }

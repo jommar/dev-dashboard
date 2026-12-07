@@ -1221,3 +1221,93 @@ test('a crowded side zone stacks the rest in a +N pill that opens the session li
   await expect(shown('failed')).toHaveCount(2);
   await expect(failed).toHaveText('+2');
 });
+
+test('ACP bots and Sessions drawer show agent attribution, route ticketless ACP to Chat, and allow stopping active ACP turns', async ({
+  page,
+  dashboard,
+}) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  const now = new Date().toISOString();
+  seed(dashboard, {
+    sessions: {
+      'BOT-1': claudeEntry('working', 'running', {
+        phase: 'implement-plan',
+        acp: { implement: { agent: 'codex', label: 'Codex', command: 'codex-acp' } },
+      }),
+    },
+    sprint: ['BOT-1', 'BOT-2'],
+  });
+  dashboard.data.claude.acpSessions = [
+    {
+      key: 'BOT-2',
+      sessionId: 'ses_ticket_abc123',
+      agent: 'opencode',
+      label: 'OpenCode',
+      command: 'opencode acp',
+      state: 'working',
+      lastActiveAt: now,
+    },
+    {
+      key: null,
+      sessionId: 'ses_free_998877',
+      agent: 'codex',
+      label: 'Codex',
+      command: 'codex-acp',
+      state: 'done',
+      lastActiveAt: now,
+    },
+  ];
+  await page.goto('/#/services');
+
+  const implBot = page.getByTestId('bot-bar-bot-BOT-1-implement');
+  await expect(implBot).toHaveAttribute('data-agent', 'codex');
+  await expect(implBot).toHaveAccessibleName('BOT-1 implement (Codex): working');
+
+  const ticketAcpBot = page.getByTestId('bot-bar-bot-BOT-2-acp');
+  await expect(ticketAcpBot).toHaveAttribute('data-phase', 'acp');
+  await expect(ticketAcpBot).toHaveAttribute('data-agent', 'opencode');
+  await expect(ticketAcpBot).toHaveAccessibleName('BOT-2 acp (OpenCode): working');
+
+  const freeAcpBot = page.getByTestId('bot-bar-bot-acp-ses_free-acp');
+  await expect(freeAcpBot).toHaveAttribute('data-phase', 'acp');
+  await expect(freeAcpBot).toHaveAttribute('data-agent', 'codex');
+  await expect(freeAcpBot).toHaveAccessibleName('acp-ses_free acp (Codex): done');
+
+  // Ticket-scoped ACP bot opens ClaudeDialog for that ticket; ticketless ACP bot opens #/chat.
+  await ticketAcpBot.click();
+  await expect(page.getByTestId('claude-dialog')).toBeVisible();
+  await expect(page.getByTestId('claude-dialog-title')).toContainText('BOT-2');
+  await page.getByTestId('claude-dialog-close').click();
+
+  await freeAcpBot.click();
+  await expect(page).toHaveURL(/#\/chat$/);
+  await expect(page.getByTestId('claude-dialog')).toHaveCount(0);
+
+  // Sessions drawer displays agent badges, searches by agent label, shows ACP copy reason, and stops active ACP turns.
+  await page.getByTestId('sessions-tab').click();
+  const drawer = page.getByTestId('sessions-drawer');
+  await expect(drawer).toBeVisible();
+  await expect(drawer.getByTestId('sessions-agent-BOT-1:implement')).toHaveText('Codex');
+  await expect(drawer.getByTestId('sessions-agent-BOT-2:acp')).toHaveText('OpenCode');
+  await expect(drawer.getByTestId('sessions-copy-off-BOT-2:acp')).toHaveAccessibleName(
+    /Runs via ACP \(OpenCode\) — open to continue/,
+  );
+  await expect(drawer.getByTestId('sessions-chat-off-BOT-2:acp')).toBeVisible();
+
+  await drawer.getByTestId('sessions-search').fill('OpenCode');
+  await expect(drawer.getByTestId('sessions-row-BOT-2:acp')).toBeVisible();
+  await expect(drawer.getByTestId('sessions-row-BOT-1:implement')).toHaveCount(0);
+
+  // Active ACP turn offers two-press Stop even when not quiet.
+  const stopBtn = drawer.getByTestId('sessions-stop-BOT-2:acp');
+  await expect(stopBtn).toBeVisible();
+  await stopBtn.click();
+  await stopBtn.click();
+  await expect
+    .poll(() =>
+      dashboard.data.claude.calls
+        .filter((call) => call.path === '/api/claude/stop')
+        .map((call) => call.body),
+    )
+    .toEqual([{ session: 'ses_ticket_abc123' }]);
+});

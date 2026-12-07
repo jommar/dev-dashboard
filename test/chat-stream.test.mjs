@@ -4,7 +4,12 @@
 // The source is a fake: nothing here touches a network.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chatReducer, costLabel, createChatStream } from '../ui/chat-stream.js';
+import {
+  chatReducer,
+  chatSessionFromQuery,
+  costLabel,
+  createChatStream,
+} from '../ui/chat-stream.js';
 
 const SESSION = '3f2b8c1a-5d4e-4f60-9a7b-1c2d3e4f5a6b';
 const USER = { id: 'u1', kind: 'user', text: 'hello' };
@@ -200,4 +205,12 @@ test('cost label: dollars to the cent, "under $0.01" below a cent, nothing for a
   assert.equal(costLabel(0), 'Session cost so far under $0.01');
   for (const bad of [null, undefined, NaN, Infinity, -0.5, '0.42', {}])
     assert.equal(costLabel(bad), '');
+});
+
+test('chatSessionFromQuery accepts UUIDs and safe opaque ACP session IDs', () => {
+  assert.equal(chatSessionFromQuery(`?session=${SESSION}`), SESSION);
+  assert.equal(chatSessionFromQuery('?session=ses_01abcXYZ-._9'), 'ses_01abcXYZ-._9');
+  for (const bad of ['', 'bad..id', 'a/b', 'has space', 'x'.repeat(129)]) {
+    assert.equal(chatSessionFromQuery(`?session=${encodeURIComponent(bad)}`), null);
+  }
 });
