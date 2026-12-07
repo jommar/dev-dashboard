@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { accessSync, constants, readFileSync } from 'node:fs';
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 const workflow = read('.github/workflows/ci.yml');
@@ -42,17 +42,16 @@ test('gate job steps run in order', () => {
   }
 });
 
-test('e2e job is separate and non-blocking', () => {
-  const e2e = job('e2e');
-  assert.match(e2e, /^\s+continue-on-error: true$/m);
-  assert.doesNotMatch(e2e, /^\s+needs:/m);
-  assert.ok(commands(e2e).includes('npx playwright install --with-deps chromium'));
-  // The specs are split across four runners; every shard of the count must be in the matrix.
-  assert.ok(commands(e2e).includes('npm run test:ui -- --shard=${{ matrix.shard }}/4'));
-  assert.match(e2e, /^\s+shard: \[1, 2, 3, 4\]$/m);
-  assert.match(e2e, /^\s+fail-fast: false$/m);
-  assert.ok(scripts['test:ui']);
+test('e2e runs in pre-push hook instead of GitHub Actions CI', () => {
+  assert.doesNotMatch(workflow, /^ {2}e2e:/m);
   assert.doesNotMatch(job('check'), /test:ui/);
+  assert.ok(scripts['test:ui']);
+  assert.match(scripts.prepare ?? '', /core\.hooksPath \.githooks/);
+
+  const hookUrl = new URL('../.githooks/pre-push', import.meta.url);
+  const hook = readFileSync(hookUrl, 'utf8');
+  accessSync(hookUrl, constants.X_OK);
+  assert.match(hook, /\bnpm run test:ui\b/);
 });
 
 test('permissions and concurrency are set', () => {
