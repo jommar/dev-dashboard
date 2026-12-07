@@ -23,8 +23,11 @@ test('check script chains lint, format:check and test in that order', () => {
   for (const name of ['lint', 'format:check', 'test']) assert.ok(scripts[name], `script ${name}`);
 });
 
-test('gate job steps run in order', () => {
-  assert.match(workflow, /^on:\n {2}push:\n {4}branches: \[master\]\n {2}pull_request:/m);
+test('gate job steps run in order on release branch', () => {
+  assert.match(
+    workflow,
+    /^on:\n {2}push:\n {4}branches: \[release\]\n {2}pull_request:\n {4}branches: \[release\]/m,
+  );
   const check = job('check');
   assert.match(check, /node-version-file: \.nvmrc/);
   assert.match(check, /cache: npm/);
@@ -42,10 +45,16 @@ test('gate job steps run in order', () => {
   }
 });
 
-test('e2e runs in pre-push hook instead of GitHub Actions CI', () => {
-  assert.doesNotMatch(workflow, /^ {2}e2e:/m);
-  assert.doesNotMatch(job('check'), /test:ui/);
+test('e2e runs on release CI and in local pre-push hook', () => {
+  const e2e = job('e2e');
+  assert.match(e2e, /^\s+continue-on-error: true$/m);
+  assert.doesNotMatch(e2e, /^\s+needs:/m);
+  assert.ok(commands(e2e).includes('npx playwright install --with-deps chromium'));
+  assert.ok(commands(e2e).includes('npm run test:ui -- --shard=${{ matrix.shard }}/4'));
+  assert.match(e2e, /^\s+shard: \[1, 2, 3, 4\]$/m);
+  assert.match(e2e, /^\s+fail-fast: false$/m);
   assert.ok(scripts['test:ui']);
+  assert.doesNotMatch(job('check'), /test:ui/);
   assert.match(scripts.prepare ?? '', /core\.hooksPath \.githooks/);
 
   const hookUrl = new URL('../.githooks/pre-push', import.meta.url);
