@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { BoardPanel, BoardSection } from '../components/BoardShell.jsx';
 import { ChatLog } from '../components/ChatTranscript.jsx';
 import { Button } from '../components/Primitives.jsx';
@@ -14,11 +14,12 @@ import {
   matchAcpPresetByCommand,
   setAcpPreference,
 } from '../lib/acp-preference.js';
-import { BOT_STATE_WORDS } from '../../ui/bot-bar.js';
+import { BOT_STATE_WORDS, botsFromTickets } from '../../ui/bot-bar.js';
 import { chatHref, costLabel } from '../../ui/chat-stream.js';
 import { tokensLabel } from '../../ui/format-tokens.js';
 import { copyText, timeAgo } from '../../ui/dom.js';
 import { can, say } from '../../ui/harness.js';
+import { phaseWords } from '../../ui/session-phases.js';
 
 const ANNOUNCEMENTS = {
   working: '{name} is working',
@@ -126,8 +127,9 @@ function ChatList({ chats, session }) {
             >
               <span className="chat-list-title">{chat.title}</span>
               <span className="chat-list-meta">
-                {BOT_STATE_WORDS[chat.state]} · {timeAgo(chat.lastActiveAt)}
-                {chat.acp?.label ? ` · ${chat.acp.label}` : ''}
+                {[BOT_STATE_WORDS[chat.state], timeAgo(chat.lastActiveAt), chat.acp?.label]
+                  .filter(Boolean)
+                  .join(' · ')}
               </span>
             </a>
           </li>
@@ -425,6 +427,28 @@ export function ChatPanel({ active, session }) {
   const harness = useHarness();
   const claude = useClaudeTickets({ active, source: 'chat' });
   const focusOnMount = useRef(false);
+  const allChats = useMemo(() => {
+    const byId = new Map();
+    for (const chat of claude.chats) byId.set(chat.id, chat);
+    for (const bot of botsFromTickets(claude.byTicket)) {
+      const id = claude.sessionIds?.[bot.ticket]?.[bot.phase];
+      if (!id || byId.has(id)) continue;
+      byId.set(id, {
+        id,
+        title: `${bot.ticket} · ${phaseWords(bot.phase)}`,
+        state: bot.state,
+        lastActiveAt: claude.lastActive?.[bot.ticket]?.[bot.phase] ?? null,
+        acp: bot.acp ?? null,
+      });
+    }
+    return [...byId.values()].sort((a, b) => {
+      if (a.state === 'working' && b.state !== 'working') return -1;
+      if (b.state === 'working' && a.state !== 'working') return 1;
+      const ta = Date.parse(a.lastActiveAt) || 0;
+      const tb = Date.parse(b.lastActiveAt) || 0;
+      return tb - ta;
+    });
+  }, [claude.chats, claude.byTicket, claude.sessionIds, claude.lastActive]);
   return (
     <BoardPanel id="chat" active={active}>
       <BoardSection
@@ -435,12 +459,12 @@ export function ChatPanel({ active, session }) {
       >
         <div className="board-pane chat-pane">
           <div className="chat">
-            <ChatList chats={claude.chats} session={session} />
+            <ChatList chats={allChats} session={session} />
             <ChatConversation
               key={session ?? 'new'}
               active={active}
               session={session}
-              chats={claude.chats}
+              chats={allChats}
               focusOnMount={focusOnMount}
             />
           </div>

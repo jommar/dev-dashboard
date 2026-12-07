@@ -236,3 +236,25 @@ test('scenario 7: an empty or unusable transcript has no items', () => {
     truncated: false,
   });
 });
+
+test('scenario 7: ACP user lines with array text content blocks become user items', () => {
+  const text = treeText([
+    tUser('u1', null, [tText('This is an unattended ACP prompt')]),
+    tAssistant('a1', 'u1', [tToolUse('toolu_1', 'Bash', { command: 'ls' })]),
+    tToolResult('r1', 'a1', 'toolu_1', 'ok', false),
+    tAssistant('a2', 'r1', [tText('done')]),
+    tUser('u2', 'a2', [tText('follow-up part 1'), tText('follow-up part 2')]),
+    tAssistant('a3', 'u2', [tText('replied')]),
+  ]);
+  const { items } = historyItems(text);
+  assert.deepEqual(
+    items.map((item) => [item.kind, item.kind === 'tool' ? item.name : item.text]),
+    [
+      ['user', 'This is an unattended ACP prompt'],
+      ['tool', 'Bash'],
+      ['assistant', 'done'],
+      ['user', 'follow-up part 1\nfollow-up part 2'],
+      ['assistant', 'replied'],
+    ],
+  );
+});

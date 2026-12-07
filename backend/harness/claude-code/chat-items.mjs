@@ -161,10 +161,20 @@ function newestBranch(text) {
   return branch.reverse();
 }
 
+function userText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return null;
+  const parts = content
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string' && block.text)
+    .map((block) => block.text);
+  return parts.length > 0 ? parts.join('\n') : null;
+}
+
 // The items of a session's transcript (the text of its `.jsonl`): the newest branch only, in order.
-// A user line with string content (and no `isMeta`) is a user item; an assistant line gives its text
-// and tool calls (a `<synthetic>` one gives nothing); a tool result goes inside its tool item. At
-// most the newest 300 items are kept, and `truncated` says when the rest was dropped.
+// A user line with string content or text content blocks (and no `isMeta`) is a user item; an
+// assistant line gives its text and tool calls (a `<synthetic>` one gives nothing); a tool result
+// goes inside its tool item. At most the newest 300 items are kept, and `truncated` says when the
+// rest was dropped.
 export function historyItems(text) {
   const items = [];
   const tools = new Map();
@@ -175,8 +185,10 @@ export function historyItems(text) {
         if (item.kind === 'tool') tools.set(item.id, item);
       }
     } else if (line.type === 'user') {
-      if (typeof line.message?.content === 'string' && line.isMeta !== true)
-        items.push({ id: line.uuid, kind: 'user', text: line.message.content });
+      if (line.isMeta !== true) {
+        const promptText = userText(line.message?.content);
+        if (promptText !== null) items.push({ id: line.uuid, kind: 'user', text: promptText });
+      }
       for (const block of resultBlocks(line)) {
         const tool = tools.get(block.tool_use_id);
         if (tool) items[items.indexOf(tool)] = withResult(tool, block);
