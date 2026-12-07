@@ -167,8 +167,12 @@ test('scenario 1: what the CLI says reaches an open stream as delta, item and st
   await child.emitLine(resultLine({ denials: ['Write'] }));
   await child.close(0);
 
-  assert.deepEqual(sink.events(), ['delta', 'delta', 'item', 'item', 'item', 'state']);
-  assert.deepEqual(sink.of('delta'), [{ text: 'Hel' }, { text: 'lo' }]);
+  assert.deepEqual(sink.events(), ['delta', 'delta', 'item', 'item', 'item', 'delta', 'state']);
+  assert.deepEqual(sink.of('delta'), [
+    { text: 'Hel' },
+    { text: 'lo' },
+    { text: 'x', parentId: 'toolu_1' },
+  ]);
   const items = sink.of('item').map(({ item }) => item);
   assert.deepEqual(items[0], { id: 'a-1', kind: 'assistant', text: 'Hello' });
   assert.deepEqual([items[1].id, items[1].result], ['toolu_1', null]);
@@ -979,4 +983,73 @@ test('over 500 records the newest are the ones kept, whatever order the folder i
   assert.equal(ids[0], idOf(total), 'the newest chat is listed first');
   assert.equal(ids.length, 100);
   assert.equal(ids.at(-1), idOf(total - 99));
+});
+
+test('readHistory loads <sessionId>/subagents/agent-*.jsonl and skips live-turn subagents via historyEnd guard', async (t) => {
+  const env = await chatEnvironment(t);
+  env.seedRecord(UUID_1);
+  const mainFile = env.writeTranscript(UUID_1, [
+    tUser('u1', null, 'run subagent'),
+    tAssistant('a1', 'u1', [tToolUse('toolu_prior', 'Agent', { prompt: 'prior' })]),
+    tToolResult('r1', 'a1', 'toolu_prior', 'prior result', false),
+    tAssistant('a2', 'r1', [tText('prior done')]),
+  ]);
+
+  const subDir = path.join(path.dirname(mainFile), UUID_1, 'subagents');
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(subDir, 'agent-prior.meta.json'),
+    JSON.stringify({ agentType: 'Explore', toolUseId: 'toolu_prior' }),
+  );
+  fs.writeFileSync(
+    path.join(subDir, 'agent-prior.jsonl'),
+    [
+      tUser('su1', null, 'prior sub prompt', { isSidechain: true }),
+      tAssistant('sa1', 'su1', [tText('prior sub reply')], { isSidechain: true }),
+    ]
+      .map((l) => JSON.stringify(l))
+      .join('\n'),
+  );
+
+  // Idle stream includes interleaved subagent items with parentId
+  const idleStream = await env.openStream(UUID_1);
+  const idleHello = idleStream.sink.messages[0].payload;
+  assert.ok(
+    idleHello.items.some(
+      (it) =>
+        it.kind === 'assistant' && it.text === 'prior sub reply' && it.parentId === 'toolu_prior',
+    ),
+  );
+  idleStream.handle.close();
+
+  // Start a new turn on the same session and simulate a live subagent written after turn start
+  const { child } = await startTurn(env, { session: UUID_1, message: 'live subagent turn' });
+  await child.emitLine(toolUseLine('la1', 'toolu_live', 'Agent', { prompt: 'live' }));
+  await child.emitLine(
+    assistantTextLine('lsa1', 'live sub stream', { parent_tool_use_id: 'toolu_live' }),
+  );
+  fs.writeFileSync(
+    path.join(subDir, 'agent-live.meta.json'),
+    JSON.stringify({ agentType: 'Explore', toolUseId: 'toolu_live' }),
+  );
+  fs.writeFileSync(
+    path.join(subDir, 'agent-live.jsonl'),
+    [tAssistant('lsa1', null, [tText('live sub stream')], { isSidechain: true })]
+      .map((l) => JSON.stringify(l))
+      .join('\n'),
+  );
+
+  const liveStream = await env.openStream(UUID_1);
+  const liveHello = liveStream.sink.messages[0].payload;
+  // Prior subagent from disk is still in history; live subagent appears only once (from turn.items)
+  assert.equal(
+    liveHello.items.filter((it) => it.id === 'sa1' && it.parentId === 'toolu_prior').length,
+    1,
+  );
+  assert.equal(
+    liveHello.items.filter((it) => it.id === 'lsa1' && it.parentId === 'toolu_live').length,
+    1,
+  );
+  liveStream.handle.close();
+  await child.close(0);
 });

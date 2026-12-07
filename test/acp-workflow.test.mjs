@@ -660,3 +660,136 @@ test('live ACP workflow runs stream delta/item/state events to #/chat and suppor
   assert.ok(idleState);
   assert.equal(idleState.payload.turn.outcome, 'stopped');
 });
+
+test('acpWorkflow preserves unattended allow by default and streams commands + subagent hierarchy', async (t) => {
+  const { home, stateDir, promptsDir } = makeEnv(t);
+  let callbacks = null;
+  let capturedOpts = null;
+  let resolveDone;
+  const fakeAcpClient = {
+    async start(opts) {
+      capturedOpts = opts;
+      callbacks = opts;
+      opts.onSession?.('ses_wf_sub_1');
+      const done = new Promise((r) => {
+        resolveDone = r;
+      });
+      return {
+        sessionId: 'ses_wf_sub_1',
+        pid: 4343,
+        cancel: () => {},
+        done,
+      };
+    },
+  };
+
+  const acpWorkflow = createAcpWorkflow({ acpClient: fakeAcpClient, stateDir, home });
+  const stubSessions = makeStubSessions({ entriesAnswer: [] });
+  const launcher = createClaudeLauncher({
+    claudeSessions: stubSessions,
+    acpWorkflow,
+    stateDir,
+    home,
+    promptsDir,
+    log: () => {},
+  });
+  const chat = createClaudeChat({
+    claudeSessions: stubSessions,
+    acpClient: fakeAcpClient,
+    acpWorkflow,
+    stateDir,
+    home,
+    log: () => {},
+  });
+
+  await launcher.launch({ key: 'TAP-707', phase: INVESTIGATE });
+  assert.equal(capturedOpts.permissionMode, 'allow');
+
+  callbacks.onCommands([{ name: 'review', description: 'Review PR', inputHint: '<pr>' }]);
+  callbacks.onUpdate({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'tool_parent',
+    title: 'Agent',
+    rawInput: { task: 'check' },
+  });
+  callbacks.onUpdate({
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: 'partial sub text' },
+    _meta: { claudeCode: { parentToolUseId: 'tool_parent' } },
+  });
+
+  const liveRun = acpWorkflow.getLiveRun('ses_wf_sub_1');
+  assert.deepEqual(liveRun.commands, [
+    { name: 'review', description: 'Review PR', inputHint: '<pr>' },
+  ]);
+  assert.deepEqual(liveRun.pendingSubagentText, { tool_parent: 'partial sub text' });
+
+  // Reconnect replay delivers commands in hello and pendingSubagentText as delta { text, parentId }
+  const received = [];
+  const handle = await chat.open({
+    session: 'ses_wf_sub_1',
+    sink: {
+      send(event, payload) {
+        received.push({ event, payload });
+        return true;
+      },
+    },
+  });
+  t.after(() => handle.close());
+
+  const hello = received.find((e) => e.event === 'hello').payload;
+  assert.deepEqual(hello.commands, [
+    { name: 'review', description: 'Review PR', inputHint: '<pr>' },
+  ]);
+  assert.ok(
+    received.some(
+      (e) =>
+        e.event === 'delta' &&
+        e.payload.text === 'partial sub text' &&
+        e.payload.parentId === 'tool_parent',
+    ),
+  );
+
+  // Explicit subagent_spawned / subagent_state_update and finishing flushes remaining subagent text
+  callbacks.onUpdate({
+    sessionUpdate: 'subagent_spawned',
+    subagentSessionId: 'sub_ses_1',
+    name: 'Reviewer',
+    task: 'Audit',
+    _meta: { claudeCode: { parentToolUseId: 'tool_parent' } },
+  });
+  callbacks.onUpdate({
+    sessionUpdate: 'subagent_state_update',
+    subagentSessionId: 'sub_ses_1',
+    state: 'completed',
+  });
+  resolveDone({
+    sessionId: 'ses_wf_sub_1',
+    text: 'done',
+    truncated: false,
+    stopReason: 'end_turn',
+    denials: [],
+    cancelled: false,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const runHistory = acpWorkflow.getRunHistory('ses_wf_sub_1');
+  assert.deepEqual(runHistory.commands, [
+    { name: 'review', description: 'Review PR', inputHint: '<pr>' },
+  ]);
+  assert.ok(
+    runHistory.items.some(
+      (it) =>
+        it.kind === 'assistant' && it.text === 'partial sub text' && it.parentId === 'tool_parent',
+    ),
+  );
+  assert.ok(
+    runHistory.items.some(
+      (it) =>
+        it.kind === 'subagent' &&
+        it.id === 'sub_ses_1' &&
+        it.status === 'completed' &&
+        it.parentId === 'tool_parent',
+    ),
+  );
+});

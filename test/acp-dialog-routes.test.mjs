@@ -782,3 +782,328 @@ test('concurrent new-chat sendAcp handshakes enforce MAX_TURNS = 4 startup cap',
   const settled = await Promise.all(pending);
   for (const res of settled) assert.equal(res.status, 200);
 });
+
+function parseSseFrames(text) {
+  const frames = [];
+  for (const block of text.split('\n\n')) {
+    if (!block.trim()) continue;
+    let event = 'message';
+    let data = '';
+    for (const line of block.split('\n')) {
+      if (line.startsWith('event: ')) event = line.slice('event: '.length);
+      else if (line.startsWith('data: ')) data = line.slice('data: '.length);
+    }
+    if (data) frames.push({ event, data: JSON.parse(data) });
+  }
+  return frames;
+}
+
+function openSseReader(base, session) {
+  let text = '';
+  let req;
+  const ready = new Promise((resolve, reject) => {
+    req = http.get(`${base}/api/claude/chat/stream?session=${session}`, (res) => {
+      res.on('data', (chunk) => {
+        text += chunk;
+      });
+      resolve({
+        status: res.statusCode,
+        text: () => text,
+        frames: () => parseSseFrames(text),
+        close: () => req.destroy(),
+      });
+    });
+    req.on('error', (err) => {
+      if (err.code !== 'ECONNRESET') reject(err);
+    });
+  });
+  return ready;
+}
+
+async function waitUntil(fn, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const v = fn();
+    if (v) return v;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error('Timed out waiting for condition');
+}
+
+test('standalone #/chat interactive permissions: SSE prompt, reconnect replay, concurrent out-of-order resolution, stop cancel, and 400/409 errors', async (t) => {
+  const tmp = makeTempDir(t);
+  const acpClient = createAcpClient();
+  const stateDir = path.join(tmp, 'state');
+  const claudeChat = createClaudeChat({
+    claudeSessions: {
+      entries: async () => [],
+      isHeld: () => false,
+      transcriptFile: async () => null,
+    },
+    acpClient,
+    stateDir,
+    home: tmp,
+    log: () => {},
+  });
+  t.after(() => claudeChat.close());
+  const f = await makeHttpFixture(t, { acpClient, claudeChat });
+
+  // Concurrent permissions resolved in reverse order
+  const cmd = `${process.execPath} ${MOCK_AGENT} --stdio --concurrent-permissions --delay-ms=80 --session-id=ses_perm_1`;
+  const sent = await f.post('/api/claude/chat/send', {
+    message: 'run concurrent tools',
+    agent: 'custom',
+    command: cmd,
+  });
+  assert.equal(sent.status, 200);
+
+  const sse1 = await openSseReader(f.base, 'ses_perm_1');
+  t.after(() => sse1.close());
+  await waitUntil(
+    () =>
+      sse1.frames().filter((fr) => fr.event === 'permission' && fr.data.status === 'pending')
+        .length === 2,
+  );
+
+  // Reconnect stream receives both pending permissions in hello.pendingPermissions
+  const sse2 = await openSseReader(f.base, 'ses_perm_1');
+  t.after(() => sse2.close());
+  await waitUntil(() => sse2.frames().some((fr) => fr.event === 'hello'));
+  const reconnectHello = sse2.frames().find((fr) => fr.event === 'hello').data;
+  assert.equal(reconnectHello.pendingPermissions.length, 2);
+
+  // Validation errors: 400 INVALID_SESSION / INVALID_PERMISSION and 409 permission_not_found / no_turn
+  assert.equal(
+    (
+      await f.post('/api/claude/chat/permission', { session: 'bad', requestId: 'r', optionId: 'a' })
+    ).json().code,
+    'INVALID_SESSION',
+  );
+  assert.equal(
+    (
+      await f.post('/api/claude/chat/permission', {
+        session: 'ses_perm_1',
+        requestId: '',
+        optionId: 'a',
+      })
+    ).json().code,
+    'INVALID_PERMISSION',
+  );
+  assert.equal(
+    (await f.post('/api/claude/chat/permission', { session: 'ses_perm_1', requestId: 'r1' })).json()
+      .code,
+    'INVALID_PERMISSION',
+  );
+  const p1 = reconnectHello.pendingPermissions[0];
+  const p2 = reconnectHello.pendingPermissions[1];
+  const badOpt = await f.post('/api/claude/chat/permission', {
+    session: 'ses_perm_1',
+    requestId: p1.requestId,
+    optionId: 'bogus-opt',
+  });
+  assert.equal(badOpt.status, 400);
+  assert.equal(badOpt.json().code, 'INVALID_PERMISSION');
+
+  const notFound = await f.post('/api/claude/chat/permission', {
+    session: 'ses_perm_1',
+    requestId: 'missing-req',
+    optionId: 'allow-1',
+  });
+  assert.equal(notFound.status, 409);
+  assert.deepEqual(notFound.json().errors, ['permission_not_found']);
+
+  // Answer p2 first, then p1
+  const res2 = await f.post('/api/claude/chat/permission', {
+    session: 'ses_perm_1',
+    requestId: p2.requestId,
+    optionId: 'reject-2',
+  });
+  assert.equal(res2.status, 200);
+  assert.deepEqual(res2.json(), { ok: true });
+
+  // Answering same requestId again returns 409 permission_not_found
+  const dupAns = await f.post('/api/claude/chat/permission', {
+    session: 'ses_perm_1',
+    requestId: p2.requestId,
+    optionId: 'reject-2',
+  });
+  assert.equal(dupAns.status, 409);
+  assert.deepEqual(dupAns.json().errors, ['permission_not_found']);
+
+  const res1 = await f.post('/api/claude/chat/permission', {
+    session: 'ses_perm_1',
+    requestId: p1.requestId,
+    optionId: 'allow-1',
+  });
+  assert.equal(res1.status, 200);
+
+  await waitUntil(() =>
+    sse1.frames().some((fr) => fr.event === 'state' && fr.data.state === 'idle'),
+  );
+  const assistant = sse1
+    .frames()
+    .find((fr) => fr.event === 'item' && fr.data.item.kind === 'assistant')?.data.item;
+  assert.ok(assistant.text.includes('conc=allow-1+reject-2'));
+
+  // After turn finishes, permission endpoint returns 409 no_turn
+  const afterDone = await f.post('/api/claude/chat/permission', {
+    session: 'ses_perm_1',
+    requestId: p1.requestId,
+    optionId: 'allow-1',
+  });
+  assert.equal(afterDone.status, 409);
+  assert.deepEqual(afterDone.json().errors, ['no_turn']);
+
+  // Stop while permission is pending cancels permission cleanly
+  const hangPermCmd = `${process.execPath} ${MOCK_AGENT} --stdio --permission-tool=Bash --delay-ms=80 --session-id=ses_perm_stop`;
+  await f.post('/api/claude/chat/send', {
+    message: 'stop perm',
+    agent: 'custom',
+    command: hangPermCmd,
+  });
+  const sseStop = await openSseReader(f.base, 'ses_perm_stop');
+  t.after(() => sseStop.close());
+  await waitUntil(() =>
+    sseStop.frames().some((fr) => fr.event === 'permission' && fr.data.status === 'pending'),
+  );
+  await f.post('/api/claude/chat/stop', { session: 'ses_perm_stop' });
+  await waitUntil(
+    () =>
+      sseStop.frames().some((fr) => fr.event === 'permission' && fr.data.status === 'cancelled') &&
+      sseStop.frames().some((fr) => fr.event === 'state' && fr.data.state === 'idle'),
+  );
+});
+
+test('standalone #/chat captures available_commands_update (including during resume), persists commands, and streams subagent hierarchy', async (t) => {
+  const tmp = makeTempDir(t);
+  const acpClient = createAcpClient();
+  const stateDir = path.join(tmp, 'state');
+  const claudeChat = createClaudeChat({
+    claudeSessions: {
+      entries: async () => [],
+      isHeld: () => false,
+      transcriptFile: async () => null,
+    },
+    acpClient,
+    stateDir,
+    home: tmp,
+    log: () => {},
+  });
+  t.after(() => claudeChat.close());
+  const f = await makeHttpFixture(t, { acpClient, claudeChat });
+
+  // Turn 1: commands + subagent
+  const cmd1 = `${process.execPath} ${MOCK_AGENT} --stdio --commands --subagent --delay-ms=50 --session-id=ses_cmd_sub_1`;
+  const sent1 = await f.post('/api/claude/chat/send', {
+    message: 'first turn',
+    agent: 'custom',
+    command: cmd1,
+  });
+  assert.equal(sent1.status, 200);
+
+  const sse1 = await openSseReader(f.base, 'ses_cmd_sub_1');
+  t.after(() => sse1.close());
+  await waitUntil(() =>
+    sse1.frames().some((fr) => fr.event === 'state' && fr.data.state === 'idle'),
+  );
+
+  const frames1 = sse1.frames();
+  const cmdEvent = frames1.find((fr) => fr.event === 'commands');
+  assert.ok(cmdEvent);
+  assert.deepEqual(cmdEvent.data.commands, [
+    { name: 'review', description: 'Review changes', inputHint: '<target>' },
+    { name: 'compact', description: 'Compact conversation' },
+  ]);
+
+  // Subagent delta & items carry parentId, and parent tool has result
+  assert.ok(
+    frames1.some(
+      (fr) =>
+        fr.event === 'delta' &&
+        fr.data.parentId === 'tool-parent-1' &&
+        fr.data.text.includes('Subagent working'),
+    ),
+  );
+  assert.ok(
+    frames1.some(
+      (fr) =>
+        fr.event === 'item' &&
+        fr.data.item.kind === 'tool' &&
+        fr.data.item.id === 'tool-child-1' &&
+        fr.data.item.parentId === 'tool-parent-1',
+    ),
+  );
+  assert.ok(
+    frames1.some(
+      (fr) =>
+        fr.event === 'item' &&
+        fr.data.item.kind === 'assistant' &&
+        fr.data.item.parentId === 'tool-parent-1' &&
+        fr.data.item.text.includes('Subagent done.'),
+    ),
+  );
+
+  // Reloading idle stream restores commands + nested subagent items from history.json
+  const reloadSse = await openSseReader(f.base, 'ses_cmd_sub_1');
+  t.after(() => reloadSse.close());
+  await waitUntil(() => reloadSse.frames().some((fr) => fr.event === 'hello'));
+  const reloadHello = reloadSse.frames().find((fr) => fr.event === 'hello').data;
+  assert.deepEqual(reloadHello.commands, [
+    { name: 'review', description: 'Review changes', inputHint: '<target>' },
+    { name: 'compact', description: 'Compact conversation' },
+  ]);
+  assert.ok(
+    reloadHello.items.some(
+      (it) => it.kind === 'tool' && it.id === 'tool-child-1' && it.parentId === 'tool-parent-1',
+    ),
+  );
+  assert.ok(
+    reloadHello.items.some(
+      (it) =>
+        it.kind === 'assistant' &&
+        it.parentId === 'tool-parent-1' &&
+        it.text.includes('Subagent done.'),
+    ),
+  );
+
+  // Turn 2 (resume without commands update): preserves prior commands in history.json
+  const cmd3 = `${process.execPath} ${MOCK_AGENT} --stdio --delay-ms=80 --session-id=ses_cmd_sub_1`;
+  await f.post('/api/claude/chat/send', {
+    session: 'ses_cmd_sub_1',
+    message: 'third turn without commands',
+    agent: 'custom',
+    command: cmd3,
+  });
+  const sse3 = await openSseReader(f.base, 'ses_cmd_sub_1');
+  t.after(() => sse3.close());
+  await waitUntil(() =>
+    sse3
+      .frames()
+      .some((fr) => (fr.event === 'state' || fr.event === 'hello') && fr.data.state === 'idle'),
+  );
+  const persisted = JSON.parse(
+    fs.readFileSync(path.join(stateDir, 'chat', 'ses_cmd_sub_1.history.json'), 'utf8'),
+  );
+  assert.deepEqual(persisted.commands, [
+    { name: 'review', description: 'Review changes', inputHint: '<target>' },
+    { name: 'compact', description: 'Compact conversation' },
+  ]);
+
+  // Turn 3 (resume with --commands-on-resume): captures commands during session/resume suppressText
+  const cmd4 = `${process.execPath} ${MOCK_AGENT} --stdio --commands-on-resume --delay-ms=80 --session-id=ses_cmd_sub_1`;
+  await f.post('/api/claude/chat/send', {
+    session: 'ses_cmd_sub_1',
+    message: 'fourth turn with resume commands',
+    agent: 'custom',
+    command: cmd4,
+  });
+  const sse4 = await openSseReader(f.base, 'ses_cmd_sub_1');
+  t.after(() => sse4.close());
+  await waitUntil(() =>
+    sse4
+      .frames()
+      .some((fr) => (fr.event === 'state' || fr.event === 'hello') && fr.data.state === 'idle'),
+  );
+  const hello4 = sse4.frames().find((fr) => fr.event === 'hello').data;
+  assert.equal(hello4.commands.length, 2);
+});

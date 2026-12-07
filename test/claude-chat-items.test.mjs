@@ -71,13 +71,39 @@ test('scenario 8: a result that is not text reads [non-text result]', () => {
   assert.equal(finished.data.item.result.text, '[non-text result]');
 });
 
-test('scenario 8: subagent traffic, init, thinking, unknown types and non-JSON lines become nothing', () => {
+test('scenario 8: subagent traffic retains parentId on deltas, items, and tool results', () => {
+  const turn = {};
+  assert.deepEqual(map(textDeltaLine('x', { parent_tool_use_id: 'toolu_9' }), turn), [
+    { event: 'delta', data: { text: 'x', parentId: 'toolu_9' } },
+  ]);
+  assert.deepEqual(map(assistantTextLine('u-4', 'sub', { parent_tool_use_id: 'toolu_9' }), turn), [
+    {
+      event: 'item',
+      data: { item: { id: 'u-4', kind: 'assistant', text: 'sub', parentId: 'toolu_9' } },
+    },
+  ]);
+  const [subTool] = map(
+    toolUseLine(
+      'u-5',
+      'toolu_8',
+      'Read',
+      { file_path: '/sub.txt' },
+      { parent_tool_use_id: 'toolu_9' },
+    ),
+    turn,
+  );
+  assert.equal(subTool.data.item.parentId, 'toolu_9');
+  const [subResult] = map(
+    toolResultLine('toolu_8', 'r', false, { parent_tool_use_id: 'toolu_9' }),
+    turn,
+  );
+  assert.equal(subResult.data.item.parentId, 'toolu_9');
+  assert.deepEqual(subResult.data.item.result, { text: 'r', isError: false });
+});
+
+test('scenario 8: init, thinking, unknown types and non-JSON lines become nothing', () => {
   const turn = {};
   const lines = [
-    textDeltaLine('x', { parent_tool_use_id: 'toolu_9' }),
-    assistantTextLine('u-4', 'sub', { parent_tool_use_id: 'toolu_9' }),
-    toolUseLine('u-5', 'toolu_8', 'Read', {}, { parent_tool_use_id: 'toolu_9' }),
-    toolResultLine('toolu_8', 'r', false, { parent_tool_use_id: 'toolu_9' }),
     initLine('0a1b2c3d-1111-4111-8111-111111111111'),
     thinkingLine('u-6'),
     { type: 'rate_limit_event' },
@@ -257,4 +283,77 @@ test('scenario 7: ACP user lines with array text content blocks become user item
       ['assistant', 'replied'],
     ],
   );
+});
+
+test('scenario 7: subagents transcripts (isSidechain: true) are recursively interleaved before 300-item slice', () => {
+  const mainText = treeText([
+    tUser('u1', null, 'investigate'),
+    tAssistant('a1', 'u1', [tToolUse('toolu_parent', 'Agent', { task: 'check' })]),
+    tToolResult('r1', 'a1', 'toolu_parent', 'summary', false),
+    tAssistant('a2', 'r1', [tText('final answer')]),
+  ]);
+  const sub1Text = treeText([
+    tUser('su1', null, 'check', { isSidechain: true }),
+    tAssistant('sa1', 'su1', [tToolUse('toolu_nested', 'Agent', { task: 'deep' })], {
+      isSidechain: true,
+    }),
+    tToolResult('sr1', 'sa1', 'toolu_nested', 'deep ok', false),
+    tAssistant('sa2', 'sr1', [tText('sub1 done')], { isSidechain: true }),
+  ]);
+  const sub2Text = treeText([
+    tAssistant('ssa1', null, [tToolUse('toolu_leaf', 'Read', { file_path: 'x.js' })], {
+      isSidechain: true,
+    }),
+    tToolResult('ssr1', 'ssa1', 'toolu_leaf', 'leaf ok', false),
+  ]);
+  const orphanSubText = treeText([
+    tAssistant('oa1', null, [tText('orphan text')], { isSidechain: true }),
+  ]);
+
+  const { items, truncated } = historyItems(mainText, [
+    { parentToolUseId: 'toolu_parent', text: sub1Text },
+    { parentToolUseId: 'toolu_nested', text: sub2Text },
+    { parentToolUseId: 'toolu_missing', text: orphanSubText },
+  ]);
+  assert.equal(truncated, false);
+  assert.deepEqual(
+    items.map((it) => [it.kind, it.id, it.parentId ?? null]),
+    [
+      ['user', 'u1', null],
+      ['tool', 'toolu_parent', null],
+      ['user', 'su1', 'toolu_parent'],
+      ['tool', 'toolu_nested', 'toolu_parent'],
+      ['tool', 'toolu_leaf', 'toolu_nested'],
+      ['assistant', 'sa2', 'toolu_parent'],
+      ['assistant', 'a2', null],
+      ['assistant', 'oa1', 'toolu_missing'],
+    ],
+  );
+  const leafTool = items.find((it) => it.id === 'toolu_leaf');
+  assert.deepEqual(leafTool.result, { text: 'leaf ok', isError: false });
+
+  // Slicing occurs AFTER interleaving: when main + subagent exceed 300, newest 300 stay
+  const bigMain = [];
+  let prev = null;
+  bigMain.push(tUser('mu0', prev, 'start'));
+  bigMain.push(tAssistant('ma0', 'mu0', [tToolUse('toolu_early', 'Agent', {})]));
+  prev = 'ma0';
+  for (let i = 1; i <= 160; i += 1) {
+    bigMain.push(tUser(`mu${i}`, prev, `q${i}`));
+    bigMain.push(tAssistant(`ma${i}`, `mu${i}`, [tText(`a${i}`)]));
+    prev = `ma${i}`;
+  }
+  const earlySub = treeText([
+    tAssistant('esa1', null, [tText('early sub')], { isSidechain: true }),
+  ]);
+  const sliced = historyItems(treeText(bigMain), [
+    { parentToolUseId: 'toolu_early', text: earlySub },
+  ]);
+  assert.equal(sliced.truncated, true);
+  assert.equal(sliced.items.length, 300);
+  assert.equal(
+    sliced.items.some((it) => it.id === 'esa1'),
+    false,
+  );
+  assert.equal(sliced.items.at(-1).id, 'ma160');
 });

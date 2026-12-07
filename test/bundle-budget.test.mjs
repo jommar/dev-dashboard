@@ -15,14 +15,16 @@ import { build } from 'vite';
 // Baseline at b2eb63d: one entry chunk, 831 KiB raw, 252 KiB gzip -9, 164 kB of CSS.
 const KIB = 1024;
 // Raised from 640→644 KiB for multi-select Sprint, Team, and Person filters on Home,
-// and to 647 KiB for app-wide ACP preference/BotBar/SessionsDrawer/api.js wiring.
-const MAX_INITIAL_RAW = 647 * KIB;
+// to 647 KiB for app-wide ACP preference/BotBar/SessionsDrawer/api.js wiring,
+// and to 650 KiB for chat-stream.js reducer/tree updates (shared via App/BotBar) and respondChatPermission in api.js.
+const MAX_INITIAL_RAW = 650 * KIB;
 // Raised from 200→202 KiB (My Tickets merged PRs, Slack ticket-thread search), 203 KiB for
 // per-PR viewer review indicators on the Pull Requests board, 206 KiB when Releases joined
 // Sprint as a second lazy consumer of useTicketSlackThreads (causing Rolldown to split it into
 // its own initial chunk), 207 KiB for shared BoardDivider / person grouping on Pull Requests,
-// 208 KiB for the optional usageAppUrl Settings field and context, and 209 KiB for app-wide ACP wiring.
-const MAX_INITIAL_GZIP = 209 * KIB;
+// 208 KiB for the optional usageAppUrl Settings field and context, 209 KiB for app-wide ACP wiring,
+// and 211 KiB for chat-stream.js reducer/tree updates and respondChatPermission in api.js.
+const MAX_INITIAL_GZIP = 211 * KIB;
 // A guard against bloat, not a target: lazy loading splits code, it must not add much of it.
 // Raised from 884 KiB for the lazy Sprint screen, which could not fit the 1.5 KiB that was left,
 // to 902 KiB for the ticket-thread search in the shared Slack hook (about 1 KiB of eager code), and
@@ -35,13 +37,15 @@ const MAX_INITIAL_GZIP = 209 * KIB;
 // to 929 KiB for multi-select Sprint, Team, and Person filters on Home,
 // to 931 KiB for usageAppUrl Settings field and clickable Sessions drawer token links,
 // to 937 KiB for the lazy ACP prompt section inside ClaudeDialog,
-// and to 944 KiB for app-wide ACP agent selection across Dialog, Chat, BotBar, Sessions, E2E/Review/Groom.
-const MAX_TOTAL_RAW = 944 * KIB;
+// to 944 KiB for app-wide ACP agent selection across Dialog, Chat, BotBar, Sessions, E2E/Review/Groom,
+// and to 955 KiB for interactive permission prompts, slash-command autocomplete, and inline subagent trees on #/chat.
+const MAX_TOTAL_RAW = 955 * KIB;
 // Raised from 180 KiB for per-PR viewer review background tints in prs.css, to 182 KiB for
 // assignee dividers in releases.css, to 183 KiB for clickable usage-link styles in sessions-drawer.css,
-// to 185 KiB for .claude-acp-* styles in claude-launcher.css, and to 187 KiB for ACP styles across
-// claude-launcher.css, sessions-drawer.css, and chat.css.
-const MAX_TOTAL_CSS = 187 * KIB;
+// to 185 KiB for .claude-acp-* styles in claude-launcher.css, to 187 KiB for ACP styles across
+// claude-launcher.css, sessions-drawer.css, and chat.css, and to 193 KiB for permission cards,
+// slash-command menu, and subagent tree styles in chat.css.
+const MAX_TOTAL_CSS = 193 * KIB;
 // Modules that must load on demand: the five rarely used screens and the two dialogs, plus the
 // markdown renderer both the viewer and the chat pull in.
 const LAZY_MODULES = [

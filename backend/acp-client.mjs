@@ -81,6 +81,26 @@ function pickPermissionOption(options, permissionMode = 'deny') {
   return { response: { outcome: { outcome: 'cancelled' } }, denied: true };
 }
 
+function normalizeCommands(rawCommands) {
+  if (!Array.isArray(rawCommands)) return [];
+  const seen = new Set();
+  const normalized = [];
+  for (const cmd of rawCommands) {
+    const name = cmd?.name;
+    if (typeof name !== 'string' || !name || /\s/.test(name) || seen.has(name)) continue;
+    seen.add(name);
+    const entry = {
+      name,
+      description: typeof cmd.description === 'string' ? cmd.description : '',
+    };
+    if (typeof cmd.input?.hint === 'string' && cmd.input.hint.length > 0) {
+      entry.inputHint = cmd.input.hint;
+    }
+    normalized.push(entry);
+  }
+  return normalized;
+}
+
 export function createAcpClient({
   spawn = spawnDefault,
   timers = { setTimeout, clearTimeout },
@@ -95,12 +115,14 @@ export function createAcpClient({
     sessionId,
     permissionMode = 'deny',
     permissionFilter,
+    onPermissionRequest,
     startupTimeoutMs = DEFAULT_ACP_STARTUP_TIMEOUT_MS,
     timeoutMs = DEFAULT_ACP_RUN_TIMEOUT_MS,
     signal,
     onSession,
     onText,
     onUpdate,
+    onCommands,
     onActivity,
     onDenial,
     additionalDirectories,
@@ -137,6 +159,7 @@ export function createAcpClient({
 
     let nextId = 1;
     const pendingRequests = new Map();
+    const pendingPermissions = new Map();
     const stderrChunks = [];
     let stderrBytes = 0;
     let stderrTruncated = false;
@@ -235,6 +258,15 @@ export function createAcpClient({
       pendingRequests.clear();
     };
 
+    const abortAllPendingPermissions = (reason = 'cancelled') => {
+      for (const entry of pendingPermissions.values()) {
+        try {
+          entry.ac.abort(reason);
+        } catch {}
+      }
+      pendingPermissions.clear();
+    };
+
     const sendMessage = (message) => {
       if (closed || child.stdin?.destroyed || child.stdin?.writableEnded) return false;
       try {
@@ -284,6 +316,7 @@ export function createAcpClient({
       if (reason !== 'acp_cancelled') {
         logFailureOnce(reason);
       }
+      abortAllPendingPermissions(cancelReason || reason);
       rejectAllPending(reason);
     };
 
@@ -319,7 +352,8 @@ export function createAcpClient({
           try {
             onActivity?.();
           } catch {}
-          let effectiveMode = permissionMode;
+          const options = Array.isArray(msg.params?.options) ? msg.params.options : [];
+          const toolName = toolNameOf(msg.params?.toolCall);
           if (typeof permissionFilter === 'function') {
             let allowed = false;
             try {
@@ -328,21 +362,100 @@ export function createAcpClient({
             } catch {
               allowed = false;
             }
-            effectiveMode = allowed ? permissionMode : 'deny';
+            if (!allowed) {
+              const picked = pickPermissionOption(options, 'deny');
+              denials.push(toolName);
+              try {
+                onDenial?.(toolName);
+              } catch {}
+              sendMessage({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: picked.response,
+              });
+              return;
+            }
           }
-          const picked = pickPermissionOption(msg.params?.options, effectiveMode);
-          if (picked.denied) {
-            const toolName = toolNameOf(msg.params?.toolCall);
-            denials.push(toolName);
-            try {
-              onDenial?.(toolName);
-            } catch {}
+          if (permissionMode !== 'interactive' || typeof onPermissionRequest !== 'function') {
+            const picked = pickPermissionOption(options, permissionMode);
+            if (picked.denied) {
+              denials.push(toolName);
+              try {
+                onDenial?.(toolName);
+              } catch {}
+            }
+            sendMessage({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: picked.response,
+            });
+            return;
           }
-          sendMessage({
-            jsonrpc: '2.0',
-            id: msg.id,
-            result: picked.response,
-          });
+          if (pendingPermissions.has(msg.id)) {
+            return;
+          }
+          const reqAc = new AbortController();
+          pendingPermissions.set(msg.id, { ac: reqAc });
+          let reqPromise;
+          try {
+            reqPromise = Promise.resolve(
+              onPermissionRequest({
+                rpcId: msg.id,
+                sessionId: activeSessionId,
+                toolCall: msg.params?.toolCall ?? null,
+                options,
+                signal: reqAc.signal,
+              }),
+            );
+          } catch (err) {
+            reqPromise = Promise.reject(err);
+          }
+          reqPromise.then(
+            (res) => {
+              if (!pendingPermissions.has(msg.id) || closed || terminationReason) return;
+              pendingPermissions.delete(msg.id);
+              const normalized = res?.outcome?.outcome ? res.outcome : res;
+              let result;
+              if (
+                normalized?.outcome === 'selected' &&
+                normalized.optionId !== undefined &&
+                options.some((o) => o?.optionId === normalized.optionId)
+              ) {
+                result = { outcome: { outcome: 'selected', optionId: normalized.optionId } };
+                const chosen = options.find((o) => o?.optionId === normalized.optionId);
+                if (chosen?.kind === 'reject_once' || chosen?.kind === 'reject_always') {
+                  denials.push(toolName);
+                  try {
+                    onDenial?.(toolName);
+                  } catch {}
+                }
+              } else {
+                result = { outcome: { outcome: 'cancelled' } };
+                denials.push(toolName);
+                try {
+                  onDenial?.(toolName);
+                } catch {}
+              }
+              sendMessage({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result,
+              });
+            },
+            () => {
+              if (!pendingPermissions.has(msg.id) || closed || terminationReason) return;
+              pendingPermissions.delete(msg.id);
+              denials.push(toolName);
+              try {
+                onDenial?.(toolName);
+              } catch {}
+              sendMessage({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: { outcome: { outcome: 'cancelled' } },
+              });
+            },
+          );
         } else {
           sendMessage({
             jsonrpc: '2.0',
@@ -353,16 +466,42 @@ export function createAcpClient({
         return;
       }
 
+      if (hasMethod && !hasId && msg.method === '$/cancel_request') {
+        const requestId = msg.params?.requestId ?? msg.params?.id;
+        const entry = pendingPermissions.get(requestId);
+        if (entry) {
+          pendingPermissions.delete(requestId);
+          try {
+            entry.ac.abort('agent_cancel');
+          } catch {}
+        }
+        return;
+      }
+
       if (hasMethod && msg.method === 'session/update') {
         const update = msg.params?.update;
+        if (update?.sessionUpdate === 'available_commands_update') {
+          const commands = normalizeCommands(update.availableCommands);
+          try {
+            onCommands?.(commands);
+          } catch {}
+        }
         if (suppressText) return;
+        const msgSessionId = msg.params?.sessionId ?? activeSessionId;
         try {
           onActivity?.();
         } catch {}
         try {
-          onUpdate?.(update);
+          onUpdate?.(update, msgSessionId);
         } catch {}
+        const parentId =
+          update?._meta?.claudeCode?.parentToolUseId ??
+          update?.parentToolUseId ??
+          update?.parent_tool_use_id ??
+          null;
         if (
+          !parentId &&
+          (!msgSessionId || msgSessionId === activeSessionId) &&
           update?.sessionUpdate === 'agent_message_chunk' &&
           update?.content?.type === 'text' &&
           typeof update.content.text === 'string'
@@ -459,6 +598,7 @@ export function createAcpClient({
         pendingLine = '';
         handleLine(tail);
       }
+      abortAllPendingPermissions(terminationReason || 'closed');
       if (pendingRequests.size > 0) {
         const reason = terminationReason || 'acp_protocol_error';
         if (reason !== 'acp_cancelled') {

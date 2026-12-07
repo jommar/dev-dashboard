@@ -2258,6 +2258,10 @@ function claudeResponse(url, method, { claude, devtools }, body) {
     return { json: { ok: true, session, chat } };
   }
   if (pathname === '/api/claude/chat/stop') return { json: { ok: true } };
+  if (pathname === '/api/claude/chat/permission') {
+    if (claude.permissionResponse) return claude.permissionResponse;
+    return { json: { ok: true } };
+  }
   if (pathname === '/api/claude/acp/prompt') {
     const queued = claude.acp?.responses?.shift();
     if (queued) return typeof queued === 'function' ? queued(body) : queued;

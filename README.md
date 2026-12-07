@@ -411,7 +411,7 @@ An agent can read the same logs three ways:
    - `GET /api/claude/tickets`, `POST /api/claude/launch`, `POST /api/claude/answers`, `POST /api/claude/approve`, `POST /api/claude/continue` and `POST /api/claude/rereview` (see [Claude launcher](#claude-launcher))
    - `GET /api/claude/usage?sessions=<uuid>,...` (token tallies per session; see [Claude usage](#claude-usage))
    - `GET /api/health` (integration health; see [Integration health](#integration-health))
-   - `POST /api/claude/chat/send`, `POST /api/claude/chat/stop` and `GET /api/claude/chat/stream?session=<uuid>` (SSE; chat with a session, with or without a ticket; see [Chat](#chat))
+   - `POST /api/claude/chat/send`, `POST /api/claude/chat/stop`, `POST /api/claude/chat/permission` and `GET /api/claude/chat/stream?session=<id>` (SSE; chat with a session, with or without a ticket; see [Chat](#chat))
    - `GET /api/active-sprint-tickets?keys=A-1,B-2` (which of those tickets are in an active Jira sprint; see [Bot bar](#bot-bar))
    - `GET /api/config` and the [Settings APIs](#setup-gate-and-apis)
 
@@ -2404,12 +2404,17 @@ has none, so there a chat cannot start.
 - **Start a chat from the drawer.** The Sessions drawer's header has a **New chat** link (also when no
   sessions are listed): it opens the Chat tab on a fresh conversation, the same as the tab's own **New
   chat**, and closes the drawer.
-- **What you see.** The history comes from the CLI's own transcript on disk (the dashboard only reads
-  it), the newest branch of the conversation. Your messages are plain text, Claude's replies are
+- **What you see.** The history comes from the CLI's own transcript on disk or the ACP session history (the dashboard only reads
+  it), the newest branch of the conversation. Your messages are plain text, replies are
   rendered Markdown with a **Copy code** button on each code block, and a **Copy** button on each message.
   A tool call is one collapsed chip (name, running, done or failed) that opens to its input and result;
-  long inputs and results are cut at 8192 characters. The reply being written streams in as it arrives.
-  Thinking and subagent traffic are not shown. The head also shows the open session's token tally from
+  long inputs and results are cut at 8192 characters. Subagent traffic (`parent_tool_use_id` and ACP subagent
+  hierarchies) is preserved and rendered as an inline collapsible tree directly under its parent tool call or
+  subagent entry across both live streams and reloaded history. The reply being written streams in as it arrives.
+  ACP sessions also advertise slash commands (`available_commands_update`) for `/` autocomplete in the composer,
+  and standalone ACP chats surface `session/request_permission` prompts interactively above the composer so you
+  can approve, reject, or cancel a requested tool call mid-turn (while background ticket workflows keep unattended
+  `allow`). The head also shows the open session's token tally from
   `GET /api/claude/usage` (`~1.2M tokens`, `at least 1.2M tokens` while incomplete), asked for when a
   chat opens and again each time a turn ends, never on a timer, and "Session cost so far" (see
   [Chat limits](#chat-limits)).
@@ -2452,37 +2457,44 @@ has none, so there a chat cannot start.
 | `POST /api/claude/chat/send`               | body `{ message, session? }`; without `session` a new standalone chat is created. Answers `{ ok: true, session, chat }` once the process has started (`chat` is null for a listed session)                                                                                                                                                   |
 | `POST /api/claude/stop`                    | body `{ session }`; ends the process of a listed session the CLI still labels `working` (the Sessions drawer's **Stop session**) and answers `{ ok: true }` once it has no pid. Refusals are 409 `CLAUDE_REFUSED` `session_running` (mid-turn), `session_not_found` or `chat_busy` (a chat turn holds it); a bad id is 400 `INVALID_SESSION` |
 | `POST /api/claude/chat/stop`               | body `{ session }`; answers `{ ok: true }` once the signal is sent                                                                                                                                                                                                                                                                           |
-| `GET /api/claude/chat/stream?session=<id>` | `text/event-stream` for one chat: `hello` first, then `item`, `delta` and `state`                                                                                                                                                                                                                                                            |
+| `POST /api/claude/chat/permission`         | body `{ session, requestId, optionId?, outcome? }`; resolves or cancels a pending interactive ACP permission prompt in a standalone chat and answers `{ ok: true }`                                                                                                                                                                          |
+| `GET /api/claude/chat/stream?session=<id>` | `text/event-stream` for one chat: `hello` first, then `item`, `delta`, `commands`, `permission` and `state`                                                                                                                                                                                                                                  |
 
-`session` is always a full session UUID; the dashboard works out the directory itself and never accepts a
+`session` is a full session UUID or safe opaque ACP session id; the dashboard works out the directory itself and never accepts a
 path, directory, model or flag. A `message` is a string of 1 to 32000 characters after trimming. The routes
 keep the launcher's rules (loopback Host, same-origin writes, JSON content type, bodies of at most 64 KiB,
 `Cache-Control: no-store`), work while setup is incomplete, and fail with the usual
 `{ code, error, errors[] }`:
 
-| Status | Code               | When                                                                                                                                                                                                                                                                                |
-| ------ | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `400`  | `INVALID_SESSION`  | `session` is present and not a UUID (send, stop, stream); checked before any file is read or process started                                                                                                                                                                        |
-| `400`  | `INVALID_MESSAGE`  | `message` is not a string, is empty once trimmed or is over 32000 characters                                                                                                                                                                                                        |
-| `409`  | `CLAUDE_REFUSED`   | `chat_busy` (a turn is already running in this chat), `session_running` (a listed session works outside the chat), `session_not_found` (not a chat, not listed, and not a launched session recovered from its transcript), `too_many_turns` (4 running), `no_turn` (stop with none) |
-| `502`  | `CLAUDE_FAILED`    | `listing_unavailable` (a listed session needs the CLI listing), `live_at_resume` (a stopped session still had a process after the wait), `spawn_failed` (the CLI could not be started, or a listed session has no directory)                                                        |
-| `429`  | `TOO_MANY_STREAMS` | 8 chat streams are already open                                                                                                                                                                                                                                                     |
-| `403`  | `INVALID_ORIGIN`   | the stream was requested cross-site (`Sec-Fetch-Site` `cross-site` or `same-site`); the other routes answer `OPERATION_FAILED` for that, this one says why                                                                                                                          |
+| Status | Code                 | When                                                                                                                                                                                                                                                                                                                                                 |
+| ------ | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `400`  | `INVALID_SESSION`    | `session` is present and not a UUID or safe ACP session id (send, stop, permission, stream); checked before any file is read or process started                                                                                                                                                                                                      |
+| `400`  | `INVALID_MESSAGE`    | `message` is not a string, is empty once trimmed or is over 32000 characters                                                                                                                                                                                                                                                                         |
+| `400`  | `INVALID_PERMISSION` | `requestId` is missing, neither a valid `optionId` nor `outcome: "cancelled"` is provided, or `optionId` is not in the pending request's options                                                                                                                                                                                                     |
+| `409`  | `CLAUDE_REFUSED`     | `chat_busy` (a turn is already running in this chat), `session_running` (a listed session works outside the chat), `session_not_found` (not a chat, not listed, and not a launched session recovered from its transcript), `too_many_turns` (4 running), `no_turn` (stop/permission with none), `permission_not_found` (no matching pending request) |
+| `502`  | `CLAUDE_FAILED`      | `listing_unavailable` (a listed session needs the CLI listing), `live_at_resume` (a stopped session still had a process after the wait), `spawn_failed` (the CLI could not be started, or a listed session has no directory)                                                                                                                         |
+| `429`  | `TOO_MANY_STREAMS`   | 8 chat streams are already open                                                                                                                                                                                                                                                                                                                      |
+| `403`  | `INVALID_ORIGIN`     | the stream was requested cross-site (`Sec-Fetch-Site` `cross-site` or `same-site`); the other routes answer `OPERATION_FAILED` for that, this one says why                                                                                                                                                                                           |
 
 A refused stream is a JSON error, because the stream's headers go out with its first event. Every event's
 data is JSON:
 
-- `hello` (always first): `{ session, kind, title, state, live, items, truncated, turn }`. `kind` is `chat`
+- `hello` (always first): `{ session, kind, title, state, live, items, truncated, turn, commands, pendingPermissions }`. `kind` is `chat`
   or `session`; `state` is `working` or `idle`; `live` is true only when the working turn is one this
   dashboard runs (it streams and can be stopped), so `state: "working", live: false` is a session working
   elsewhere; `items` is the history followed by the turn in flight; `turn` is the last turn of this
-  dashboard process on the session, or null. A new `hello` **replaces** what the browser had, which is how a
+  dashboard process on the session, or null; `commands` is the session's current slash commands; `pendingPermissions`
+  lists any unresolved interactive permission requests. A new `hello` **replaces** what the browser had, which is how a
   reconnect or Refresh recovers.
 - `item`: `{ item }`, an upsert by `item.id`. Items are `{ id, kind: "user", text }`,
-  `{ id, kind: "assistant", text }` (Markdown) and `{ id, kind: "tool", name, input, result, truncated }`; a
+  `{ id, kind: "assistant", text, parentId? }`, `{ id, kind: "tool", name, input, result, truncated, parentId? }`
+  and `{ id, kind: "subagent", name, task, prompt?, status, parentId? }`; a
   tool item is sent when the call starts (`result` null) and again with `{ text, isError }` when it ends.
-- `delta`: `{ text }`, more of the reply being written; the finished assistant `item` replaces it. It is
-  dropped for a client that is not keeping up; `item` and `state` never are.
+- `delta`: `{ text, parentId? }`, more of a top-level or subagent reply being written; the finished assistant
+  `item` replaces it. It is dropped for a client that is not keeping up; `item`, `commands`, `permission`, and
+  `state` never are.
+- `commands`: `{ commands }`, updated list of `{ name, description?, inputHint? }` slash commands advertised by the ACP session.
+- `permission`: `{ requestId, status, toolCall?, options?, createdAt?, optionId? }`, where `status` is `"pending"`, `"resolved"`, or `"cancelled"`.
 - `state`: `{ state: "working" }` when a turn starts, and `{ state: "idle", turn }` when it ends, where
   `turn` is `{ outcome, reason, error, denials, costUsd }`: `outcome` is `completed`, `stopped` or `failed`;
   `reason` is `spawn_failed`, `api_error` or `exited` for a failure; `error` is the CLI's own error text (2000
@@ -2526,9 +2538,10 @@ Chat head, the Claude dialog header and the Sessions drawer's rows ask for it (s
   turn can outlive a dev restart (development only: `npm start` handles `SIGTERM`, which ends every turn's
   process and every chat stream). It is deliberately not switched to `SIGTERM`, because that would also stop
   every service the dashboard manages on each dev restart.
-- **Tool permissions are the plain CLI's.** A chat turn passes no permission flag, so the session runs
-  under your own Claude settings, like the launcher. There is no approve or deny prompt in the app: a tool
-  that needs approval is denied and shown in the turn's note (`denials`).
+- **Tool permissions.** Standalone ACP chats run in interactive permission mode: `session/request_permission`
+  requests stream to `#/chat` over SSE (`permission`) and pause the tool call until you select an option or
+  cancel via `POST /api/claude/chat/permission`. Background ticket workflows preserve unattended `allow`
+  unless explicitly overridden. Any rejected or denied tool call is also listed in the turn's `denials` note.
 - **Cost is cumulative.** The turn's `costUsd` is the CLI's total for the session, so on a resumed
   session it is cumulative, not per turn. The Chat head shows it as "Session cost so far $0.42"
   ("under $0.01" below a cent), only while the chat is idle and only for a chat this process has run a
@@ -2557,7 +2570,7 @@ Chat head, the Claude dialog header and the Sessions drawer's rows ask for it (s
   dashboard was also run end to end on the real CLI and in a real browser (a removed scratch session: its
   drawer row's Chat icon opens the history from the transcript, and a reply keeps the context), besides the
   tests.
-- **Out of scope:** approving tool calls in the app, choosing a directory, model or MCP servers, renaming,
+- **Out of scope:** choosing a directory, model or MCP servers, renaming,
   deleting or archiving a chat, live output of a session running in the background (Refresh reads its
   transcript), syntax highlighting and attachments.
 

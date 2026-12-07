@@ -1,12 +1,14 @@
 // chat-stream.js — this dashboard tab's end of one chat's server-sent events (GET
-// /api/claude/chat/stream?session=<uuid>).
+// /api/claude/chat/stream?session=<id>).
 //
-// The server speaks four events, always `hello` first: `hello` (the whole chat so far), `item` (a
-// message or tool call, an upsert by id), `delta` (more text of the reply being written) and `state`
-// (a turn starts or ends). `chatReducer` folds each into one view; `createChatStream` is the
-// hello-first client over an EventSource-like. Both are pure of the page: `open` makes the source.
+// The server speaks six events, always `hello` first: `hello` (the whole chat so far), `item` (a
+// message, tool call, or subagent item, an upsert by id), `delta` (more text of a reply or subagent
+// reply being written), `commands` (available slash commands for the session), `permission` (interactive
+// tool permission request updates), and `state` (a turn starts or ends). `chatReducer` folds each into
+// one view; `createChatStream` is the hello-first client over an EventSource-like. Both are pure of the
+// page: `open` makes the source.
 
-const KINDS = ['hello', 'item', 'delta', 'state'];
+const KINDS = ['hello', 'item', 'delta', 'state', 'commands', 'permission'];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACP_SESSION_ID = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -29,10 +31,19 @@ export function costLabel(cost) {
 
 // The view after one event, `{ type, data }` (the event's name and its parsed JSON). `view` is null
 // before `hello`, and every other event leaves it null: a stream that has not said hello has said
-// nothing yet. The view is the hello's fields plus `tail`, the reply being written (not an item until
-// the finished assistant item replaces it). Never edits `view`.
+// nothing yet. The view is the hello's fields plus `tail` (top-level reply being written),
+// `subagentTails` (live text keyed by `parentId`), `commands` (session slash commands), and
+// `permissions` (pending interactive permission prompts). Never edits `view`.
 export function chatReducer(view, { type, data }) {
-  if (type === 'hello') return { ...data, tail: '' };
+  if (type === 'hello') {
+    return {
+      ...data,
+      tail: '',
+      subagentTails: {},
+      commands: Array.isArray(data.commands) ? data.commands : [],
+      permissions: Array.isArray(data.pendingPermissions) ? data.pendingPermissions : [],
+    };
+  }
   if (!view) return null;
   switch (type) {
     case 'item': {
@@ -40,30 +51,178 @@ export function chatReducer(view, { type, data }) {
       const at = view.items.findIndex(({ id }) => id === item.id);
       const items =
         at < 0 ? [...view.items, item] : view.items.map((it, index) => (index === at ? item : it));
-      return { ...view, items, tail: item.kind === 'assistant' ? '' : view.tail };
+      let tail = view.tail;
+      let subagentTails = view.subagentTails ?? {};
+      if (item.kind === 'assistant') {
+        if (item.parentId) {
+          if (Object.hasOwn(subagentTails, item.parentId)) {
+            const nextTails = { ...subagentTails };
+            delete nextTails[item.parentId];
+            subagentTails = nextTails;
+          }
+        } else {
+          tail = '';
+        }
+      }
+      return { ...view, items, tail, subagentTails };
     }
-    case 'delta':
-      return { ...view, tail: view.tail + data.text };
-    case 'state':
+    case 'delta': {
+      const text = typeof data?.text === 'string' ? data.text : '';
+      if (!text) return view;
+      if (data.parentId) {
+        const prev = view.subagentTails ?? {};
+        return {
+          ...view,
+          subagentTails: {
+            ...prev,
+            [data.parentId]: (prev[data.parentId] ?? '') + text,
+          },
+        };
+      }
+      return { ...view, tail: view.tail + text };
+    }
+    case 'commands':
+      return {
+        ...view,
+        commands: Array.isArray(data?.commands) ? data.commands : [],
+      };
+    case 'permission': {
+      const current = view.permissions ?? [];
+      if (data?.status === 'pending' && typeof data.requestId === 'string') {
+        const entry = {
+          requestId: data.requestId,
+          status: 'pending',
+          toolCall: data.toolCall ?? null,
+          options: Array.isArray(data.options) ? data.options : [],
+          createdAt: data.createdAt ?? null,
+        };
+        const at = current.findIndex((p) => p.requestId === data.requestId);
+        const permissions =
+          at < 0 ? [...current, entry] : current.map((p, index) => (index === at ? entry : p));
+        return { ...view, permissions };
+      }
+      if (data?.status === 'resolved' || data?.status === 'cancelled') {
+        const permissions = current.filter((p) => p.requestId !== data.requestId);
+        return permissions.length === current.length ? view : { ...view, permissions };
+      }
+      return view;
+    }
+    case 'state': {
       // A turn this dashboard runs is one it streams and can stop, so working here is live.
       if (data.state === 'working') return { ...view, state: 'working', live: true };
       // A reply cut short (Stop, a failure) never became an item; what was written stays, as one.
+      const flushed = [];
+      if (view.tail) {
+        flushed.push({ id: `partial-${view.items.length}`, kind: 'assistant', text: view.tail });
+      }
+      const subTails = view.subagentTails ?? {};
+      let subIdx = 0;
+      for (const [parentId, text] of Object.entries(subTails)) {
+        if (!text) continue;
+        flushed.push({
+          id: `partial-sub-${parentId}-${subIdx++}`,
+          kind: 'assistant',
+          text,
+          parentId,
+        });
+      }
       return {
         ...view,
         state: 'idle',
         live: false,
         turn: data.turn,
-        items: view.tail
-          ? [
-              ...view.items,
-              { id: `partial-${view.items.length}`, kind: 'assistant', text: view.tail },
-            ]
-          : view.items,
+        items: flushed.length ? [...view.items, ...flushed] : view.items,
         tail: '',
+        subagentTails: {},
+        permissions: [],
       };
+    }
     default:
       return view;
   }
+}
+
+// Groups flat transcript items + live `subagentTails` into a forest of `{ item, children, tail }`
+// nodes while preserving insertion order, supporting arbitrary nesting depth, synthesizing fallback
+// subagent containers when a parent item is missing (e.g. truncated history), and guarding against
+// cyclic `parentId` chains.
+export function buildChatTree(items = [], subagentTails = {}) {
+  const nodesById = new Map();
+  const ordered = [];
+  for (const item of items) {
+    if (!item || typeof item.id !== 'string') continue;
+    const node = { item, children: [], tail: '' };
+    nodesById.set(item.id, node);
+    ordered.push(node);
+  }
+
+  const attachedParent = new Map();
+  const wouldCycle = (childId, parentId) => {
+    const seen = new Set([childId]);
+    let cursor = parentId;
+    while (cursor) {
+      if (seen.has(cursor)) return true;
+      seen.add(cursor);
+      cursor = attachedParent.get(cursor);
+    }
+    return false;
+  };
+
+  const roots = [];
+  const syntheticParents = new Set();
+  for (const node of ordered) {
+    const parentId = node.item.parentId;
+    if (!parentId || wouldCycle(node.item.id, parentId)) {
+      roots.push(node);
+      continue;
+    }
+    let parent = nodesById.get(parentId);
+    if (!parent) {
+      parent = {
+        item: {
+          id: parentId,
+          kind: 'subagent',
+          name: 'Subagent',
+          task: parentId,
+          status: 'done',
+        },
+        children: [],
+        tail: '',
+      };
+      nodesById.set(parentId, parent);
+      syntheticParents.add(parentId);
+      roots.push(parent);
+    }
+    attachedParent.set(node.item.id, parentId);
+    parent.children.push(node);
+  }
+
+  for (const [parentId, tailText] of Object.entries(subagentTails ?? {})) {
+    if (!tailText) continue;
+    let parent = nodesById.get(parentId);
+    if (!parent) {
+      parent = {
+        item: {
+          id: parentId,
+          kind: 'subagent',
+          name: 'Subagent',
+          task: parentId,
+          status: 'running',
+        },
+        children: [],
+        tail: tailText,
+      };
+      nodesById.set(parentId, parent);
+      roots.push(parent);
+    } else {
+      parent.tail = tailText;
+      if (syntheticParents.has(parentId)) {
+        parent.item = { ...parent.item, status: 'running' };
+      }
+    }
+  }
+
+  return roots;
 }
 
 // Opens the source on `listen(fn)` and hands `fn({ type, data })` every event after the first hello (a
