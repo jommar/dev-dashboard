@@ -793,3 +793,158 @@ test('acpWorkflow preserves unattended allow by default and streams commands + s
     ),
   );
 });
+
+test('claude-launcher self-heals stale stopped/failed ACP launch.json when transcript progressed after acpFinishedAt', async (t) => {
+  const { home, stateDir, promptsDir } = makeEnv(t);
+  const finishedAt = 1_700_000_000_000;
+
+  // TAP-801: groom stopped at finishedAt, transcript updated 60s later -> should self-heal to done
+  const dirHealed = path.join(stateDir, 'TAP-801');
+  fs.mkdirSync(dirHealed, { recursive: true });
+  fs.writeFileSync(
+    path.join(dirHealed, 'launch.json'),
+    JSON.stringify({
+      groom: {
+        name: 'TAP-801-groom',
+        launchedAt: finishedAt - 30_000,
+        id: 'ses_heal',
+        acpSessionId: 'ses_heal_1111',
+        acpAgent: 'claude',
+        acpLabel: 'Claude Code',
+        acpCommand: 'claude-agent-acp',
+        acpState: 'stopped',
+        acpStopReason: 'cancelled',
+        acpFinishedAt: finishedAt,
+      },
+    }),
+  );
+
+  // TAP-802: groom stopped at finishedAt, transcript mtime only 1s later (within 5s grace) -> stays failed
+  const dirGrace = path.join(stateDir, 'TAP-802');
+  fs.mkdirSync(dirGrace, { recursive: true });
+  fs.writeFileSync(
+    path.join(dirGrace, 'launch.json'),
+    JSON.stringify({
+      groom: {
+        name: 'TAP-802-groom',
+        launchedAt: finishedAt - 30_000,
+        id: 'ses_grac',
+        acpSessionId: 'ses_grace_2222',
+        acpAgent: 'claude',
+        acpLabel: 'Claude Code',
+        acpCommand: 'claude-agent-acp',
+        acpState: 'stopped',
+        acpStopReason: 'cancelled',
+        acpFinishedAt: finishedAt,
+      },
+    }),
+  );
+
+  const acpWorkflow = createAcpWorkflow({ acpClient: createAcpClient(), stateDir, home });
+  const stubSessions = {
+    ...makeStubSessions({ entriesAnswer: [] }),
+    lastActive: async () =>
+      new Map([
+        ['ses_heal_1111', finishedAt + 60_000],
+        ['ses_grace_2222', finishedAt + 1_000],
+      ]),
+  };
+  const launcher = createClaudeLauncher({
+    claudeSessions: stubSessions,
+    acpWorkflow,
+    stateDir,
+    home,
+    promptsDir,
+    log: () => {},
+  });
+
+  const listed = await launcher.list();
+  assert.equal(listed.tickets['TAP-801'].groom.state, 'done');
+  assert.equal(listed.tickets['TAP-802'].groom.state, 'failed');
+
+  const healedDisk = JSON.parse(fs.readFileSync(path.join(dirHealed, 'launch.json'), 'utf8'));
+  assert.equal(healedDisk.groom.acpState, 'done');
+  assert.equal(healedDisk.groom.acpStopReason, 'resumed');
+  assert.equal(healedDisk.groom.acpFinishedAt, finishedAt + 60_000);
+
+  const graceDisk = JSON.parse(fs.readFileSync(path.join(dirGrace, 'launch.json'), 'utf8'));
+  assert.equal(graceDisk.groom.acpState, 'stopped');
+});
+
+test('claude-chat onSessionTurnState syncs resumed workflow session state back to launch.json', async (t) => {
+  const { home, stateDir, promptsDir } = makeEnv(t);
+  const ticketDir = path.join(stateDir, 'TAP-803');
+  fs.mkdirSync(ticketDir, { recursive: true });
+  const launchFile = path.join(ticketDir, 'launch.json');
+  fs.writeFileSync(
+    launchFile,
+    JSON.stringify({
+      groom: {
+        name: 'TAP-803-groom',
+        launchedAt: 1_000,
+        id: 'ses_sync',
+        acpSessionId: 'ses_sync_3333',
+        acpAgent: 'claude',
+        acpLabel: 'Claude Code',
+        acpCommand: 'claude-agent-acp',
+        acpState: 'stopped',
+        acpStopReason: 'cancelled',
+        acpFinishedAt: 2_000,
+      },
+    }),
+  );
+
+  let resolveDone;
+  const fakeAcpClient = {
+    start: async ({ sessionId, onSession }) => {
+      onSession?.(sessionId);
+      return {
+        sessionId,
+        pid: 99999,
+        cancel: async () => {},
+        done: new Promise((resolve) => {
+          resolveDone = resolve;
+        }),
+      };
+    },
+  };
+
+  const acpWorkflow = createAcpWorkflow({ acpClient: fakeAcpClient, stateDir, home });
+  const launcher = createClaudeLauncher({
+    claudeSessions: makeStubSessions({ entriesAnswer: [] }),
+    acpWorkflow,
+    stateDir,
+    home,
+    promptsDir,
+    log: () => {},
+  });
+  const chat = createClaudeChat({
+    claudeSessions: makeStubSessions({ entriesAnswer: [] }),
+    acpClient: fakeAcpClient,
+    acpWorkflow,
+    stateDir,
+    home,
+    log: () => {},
+    onSessionTurnState: (sessionId, update) => launcher.syncAcpSessionState(sessionId, update),
+  });
+
+  await chat.send({ session: 'ses_sync_3333', message: 'finish up' });
+  await new Promise((r) => setTimeout(r, 20));
+  const whileWorking = JSON.parse(fs.readFileSync(launchFile, 'utf8'));
+  assert.equal(whileWorking.groom.acpState, 'working');
+  assert.equal(whileWorking.groom.acpStopReason, undefined);
+
+  resolveDone({
+    sessionId: 'ses_sync_3333',
+    text: 'All set',
+    truncated: false,
+    stopReason: 'end_turn',
+    denials: [],
+    cancelled: false,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  const afterDone = JSON.parse(fs.readFileSync(launchFile, 'utf8'));
+  assert.equal(afterDone.groom.acpState, 'done');
+  assert.equal(afterDone.groom.acpStopReason, 'end_turn');
+  assert.ok(Number.isFinite(afterDone.groom.acpFinishedAt));
+});

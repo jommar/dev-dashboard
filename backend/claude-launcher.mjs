@@ -327,6 +327,17 @@ export function createClaudeLauncher({
     );
   }
 
+  const ALL_LAUNCH_PHASES = [
+    INVESTIGATE,
+    IMPLEMENT,
+    GROOM,
+    REVIEW,
+    SPEC_REVIEW,
+    E2E,
+    REVIEW_REQUEST,
+  ];
+  const HEAL_GRACE_MS = 5_000;
+
   const makeOnFinish = (key, phase, launchedAt) => (finish) =>
     withTicketLock(key, () => {
       const current = readObject(launchPath(key)).value;
@@ -342,6 +353,91 @@ export function createClaudeLauncher({
         },
       });
     });
+
+  // Keeps a ticket's launch.json acpState in sync when a workflow session is resumed from #/chat.
+  async function syncAcpSessionState(sessionId, { state, stopReason = null, finishedAt } = {}) {
+    if (typeof sessionId !== 'string' || !sessionId) return false;
+    if (!['working', 'done', 'stopped', 'failed'].includes(state)) return false;
+    for (const key of ticketKeys()) {
+      const launch = readObject(launchPath(key)).value;
+      if (!launch) continue;
+      const phase = ALL_LAUNCH_PHASES.find((p) => launch[p]?.acpSessionId === sessionId);
+      if (!phase) continue;
+      return withTicketLock(key, () => {
+        const current = readObject(launchPath(key)).value;
+        const rec = current?.[phase];
+        if (!rec || rec.acpSessionId !== sessionId) return false;
+        const next = { ...rec, acpState: state };
+        if (state === 'working') {
+          delete next.acpStopReason;
+          delete next.acpFinishedAt;
+        } else {
+          next.acpStopReason = stopReason ?? null;
+          next.acpFinishedAt = Number.isFinite(finishedAt) ? finishedAt : now();
+        }
+        writeJson(launchPath(key), { ...current, [phase]: next });
+        return true;
+      });
+    }
+    return false;
+  }
+
+  // Self-heals launch.json records stuck in 'stopped' or 'failed' when the underlying session
+  // transcript progressed well after acpFinishedAt (e.g. resumed via CLI or #/chat before sync).
+  async function healStaleAcpLaunches(keys) {
+    const candidates = [];
+    for (const key of keys) {
+      const launch = readObject(launchPath(key)).value;
+      if (!launch) continue;
+      for (const phase of ALL_LAUNCH_PHASES) {
+        const rec = launch[phase];
+        const id = rec?.acpSessionId;
+        if (
+          typeof id === 'string' &&
+          id &&
+          (rec.acpState === 'stopped' || rec.acpState === 'failed') &&
+          Number.isFinite(rec.acpFinishedAt) &&
+          !acpWorkflow?.isHeld(id) &&
+          !isExternalHeld(id)
+        ) {
+          candidates.push({ key, phase, sessionId: id, acpFinishedAt: rec.acpFinishedAt });
+        }
+      }
+    }
+    if (!candidates.length) return;
+    let times;
+    try {
+      times = await claudeSessions.lastActive(
+        candidates.map((c) => ({ sessionId: c.sessionId, cwd: launchDirectory })),
+      );
+    } catch {
+      return;
+    }
+    for (const c of candidates) {
+      const ts = times?.get(c.sessionId);
+      if (!Number.isFinite(ts) || ts <= c.acpFinishedAt + HEAL_GRACE_MS) continue;
+      await withTicketLock(c.key, () => {
+        const current = readObject(launchPath(c.key)).value;
+        const rec = current?.[c.phase];
+        if (
+          !rec ||
+          rec.acpSessionId !== c.sessionId ||
+          (rec.acpState !== 'stopped' && rec.acpState !== 'failed') ||
+          rec.acpFinishedAt !== c.acpFinishedAt
+        )
+          return;
+        writeJson(launchPath(c.key), {
+          ...current,
+          [c.phase]: {
+            ...rec,
+            acpState: 'done',
+            acpStopReason: 'resumed',
+            acpFinishedAt: Math.floor(ts),
+          },
+        });
+      });
+    }
+  }
 
   // One launch or answer at a time per ticket, so their reads and writes never interleave.
   function withTicketLock(key, task) {
@@ -1016,7 +1112,10 @@ export function createClaudeLauncher({
     const times = await claudeSessions.lastActive(allSessions);
     if (acpWorkflow) {
       const acpTimes = await acpWorkflow.lastActive(allSessions);
-      for (const [id, ts] of acpTimes) times.set(id, ts);
+      for (const [id, ts] of acpTimes) {
+        const existing = times.get(id);
+        if (!Number.isFinite(existing) || ts > existing) times.set(id, ts);
+      }
     }
     const lastActive = {};
     for (const [key, phases] of sessionsOf) {
@@ -1080,6 +1179,7 @@ export function createClaudeLauncher({
     let entries = keys.length ? await claudeSessions.entries() : [];
     if (entries) await recoverOrphans(keys, entries);
     if (acpWorkflow && keys.length) {
+      await healStaleAcpLaunches(keys);
       const acpEntries = acpWorkflow.entries(allTicketLaunches(keys));
       entries = entries ? mergeEntries(entries, acpEntries) : acpEntries;
     }
@@ -1126,5 +1226,15 @@ export function createClaudeLauncher({
     return { ok: true, key, name, text: fill(template, values) };
   }
 
-  return { list, launch, answer, approve, continueSession, rereview, launchedName, renderPrompt };
+  return {
+    list,
+    launch,
+    answer,
+    approve,
+    continueSession,
+    rereview,
+    launchedName,
+    renderPrompt,
+    syncAcpSessionState,
+  };
 }

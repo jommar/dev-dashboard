@@ -219,6 +219,7 @@ export function createClaudeChat({
   acpClient = null,
   acpWorkflow = null,
   acpDialog = null,
+  onSessionTurnState = null,
   stateDir = CLAUDE_STATE_DIR,
   home = os.homedir(),
   fs = fsDefault,
@@ -800,6 +801,20 @@ export function createClaudeChat({
     finished.set(turn.session, summary);
     if (finished.size > MAX_FINISHED_TURNS) finished.delete(finished.keys().next().value);
     if (turn.record) recordOutcome(turn.record, summary.outcome);
+    if (onSessionTurnState && turn.session) {
+      const state =
+        summary.outcome === 'completed' || summary.outcome === 'done'
+          ? 'done'
+          : summary.outcome === 'stopped'
+            ? 'stopped'
+            : 'failed';
+      const stopReason =
+        summary.reason ??
+        (state === 'done' ? 'end_turn' : state === 'stopped' ? 'cancelled' : null);
+      Promise.resolve(
+        onSessionTurnState(turn.session, { state, stopReason, finishedAt: now() }),
+      ).catch(() => {});
+    }
     broadcast(turn.session, 'state', { state: 'idle', turn: summary });
   }
 
@@ -990,6 +1005,20 @@ export function createClaudeChat({
     finished.set(turn.session, summary);
     if (finished.size > MAX_FINISHED_TURNS) finished.delete(finished.keys().next().value);
     if (turn.record) recordOutcome(turn.record, summary.outcome);
+    if (onSessionTurnState && turn.session) {
+      const state =
+        summary.outcome === 'completed' || summary.outcome === 'done'
+          ? 'done'
+          : summary.outcome === 'stopped'
+            ? 'stopped'
+            : 'failed';
+      const stopReason =
+        summary.reason ??
+        (state === 'done' ? 'end_turn' : state === 'stopped' ? 'cancelled' : null);
+      Promise.resolve(
+        onSessionTurnState(turn.session, { state, stopReason, finishedAt: now() }),
+      ).catch(() => {});
+    }
     broadcast(turn.session, 'state', { state: 'idle', turn: summary });
   }
 
@@ -1415,6 +1444,9 @@ export function createClaudeChat({
       }
 
       broadcast(id, 'state', { state: 'working' });
+      if (resumingExisting && onSessionTurnState) {
+        Promise.resolve(onSessionTurnState(id, { state: 'working' })).catch(() => {});
+      }
       broadcast(id, 'item', { item: user });
 
       started.done.then(
@@ -1506,6 +1538,9 @@ export function createClaudeChat({
       const user = { id: randomUUID(), kind: 'user', text: message };
       remember(turn, user);
       broadcast(id, 'state', { state: 'working' });
+      if (resuming && onSessionTurnState) {
+        Promise.resolve(onSessionTurnState(id, { state: 'working' })).catch(() => {});
+      }
       broadcast(id, 'item', { item: user });
       return { ok: true, session: id, chat: record ? publicChat(record) : null };
     } catch (error) {

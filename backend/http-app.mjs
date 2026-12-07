@@ -323,6 +323,8 @@ export function createHttpHandler({ settings, manager, integrations = {} }) {
       acpWorkflow,
       acpDialog,
       launchedName: (id) => claudeLauncher.launchedName?.(id) ?? null,
+      onSessionTurnState: (sessionId, update) =>
+        claudeLauncher.syncAcpSessionState?.(sessionId, update),
     });
   claudeChatRef = claudeChat;
   const claudeUsage = integrations.claudeUsage || createUsageReader({ harness });
