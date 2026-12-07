@@ -2,6 +2,7 @@
 // Manages launch, resume, stop, restart reconciliation, {STATUS_FILE} directory access,
 // fail-closed spec-review tool/path filtering, and lifecycle callbacks under ticket locks.
 
+import { randomUUID } from 'node:crypto';
 import fsDefault from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -38,6 +39,37 @@ const EXPLICIT_REVIEW_MCP_ACTIONS = new Set([
   'slack_prepare_write',
   'slack_confirm_write',
 ]);
+
+const MAX_TURN_ITEMS = 500;
+const MAX_TOOL_TEXT = 16 * 1024;
+
+function cutToolText(text) {
+  if (typeof text !== 'string') return { text: '', cut: false };
+  if (text.length <= MAX_TOOL_TEXT) return { text, cut: false };
+  return { text: text.slice(0, MAX_TOOL_TEXT), cut: true };
+}
+
+function formatToolOutput(update) {
+  if (typeof update?.rawOutput === 'string') return update.rawOutput;
+  if (update?.rawOutput !== undefined && update?.rawOutput !== null) {
+    try {
+      return JSON.stringify(update.rawOutput, null, 2);
+    } catch {
+      return String(update.rawOutput);
+    }
+  }
+  if (Array.isArray(update?.content)) {
+    return update.content
+      .map((part) => {
+        if (typeof part?.text === 'string') return part.text;
+        if (typeof part?.content?.text === 'string') return part.content.text;
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
+}
 
 function shortIdOf(sessionId) {
   return String(sessionId).slice(0, 8);
@@ -196,6 +228,136 @@ export function createAcpWorkflow({
 } = {}) {
   const runs = new Map();
   const heldSessionIds = new Set();
+  const listeners = new Set();
+
+  function emit(sessionId, event, payload) {
+    if (!sessionId) return;
+    for (const listener of listeners) {
+      try {
+        listener(sessionId, event, payload);
+      } catch {}
+    }
+  }
+
+  function rememberItem(stream, item) {
+    const at = stream.items.findIndex((known) => known.id === item.id);
+    if (at !== -1) stream.items[at] = item;
+    else stream.items.push(item);
+    if (stream.items.length > MAX_TURN_ITEMS) {
+      stream.items.shift();
+      stream.truncated = true;
+    }
+  }
+
+  function flushStreamText(stream) {
+    if (!stream.pendingText) return;
+    const item = { id: randomUUID(), kind: 'assistant', text: stream.pendingText };
+    stream.pendingText = '';
+    rememberItem(stream, item);
+    emit(stream.sessionId, 'item', { item });
+  }
+
+  function ensureStreamStarted(stream, sessionId) {
+    if (sessionId && !stream.sessionId) stream.sessionId = sessionId;
+    if (!stream.sessionId || stream.startedEmitted) return;
+    stream.startedEmitted = true;
+    emit(stream.sessionId, 'state', { state: 'working' });
+    if (stream.userPrompt) {
+      const user = { id: randomUUID(), kind: 'user', text: stream.userPrompt };
+      rememberItem(stream, user);
+      emit(stream.sessionId, 'item', { item: user });
+    }
+  }
+
+  function createRunStream({ sessionId = null, prompt = null, isResume = false, prior = null }) {
+    const stream = {
+      sessionId,
+      isResume,
+      userPrompt: typeof prompt === 'string' && prompt ? prompt : null,
+      startedEmitted: false,
+      items: prior?.items ? [...prior.items] : [],
+      truncated: Boolean(prior?.truncated),
+      pendingText: '',
+      tools: new Map(),
+      denials: [],
+      ended: false,
+    };
+    const callbacks = {
+      onSession: (liveId) => {
+        ensureStreamStarted(stream, liveId);
+      },
+      onText: (chunk) => {
+        if (stream.ended || !chunk) return;
+        ensureStreamStarted(stream);
+        stream.pendingText += chunk;
+        emit(stream.sessionId, 'delta', { text: chunk });
+      },
+      onUpdate: (update) => {
+        if (stream.ended || !update || typeof update !== 'object') return;
+        ensureStreamStarted(stream);
+        if (update.sessionUpdate === 'tool_call' && typeof update.toolCallId === 'string') {
+          flushStreamText(stream);
+          const raw = update.rawInput ?? update.input ?? {};
+          const rawStr = typeof raw === 'string' ? raw : JSON.stringify(raw, null, 2);
+          const { text, cut } = cutToolText(rawStr);
+          const name = String(update.title || update.name || update.kind || 'tool');
+          const item = {
+            id: update.toolCallId,
+            kind: 'tool',
+            name,
+            input: text,
+            result: null,
+            truncated: cut,
+          };
+          stream.tools.set(item.id, item);
+          rememberItem(stream, item);
+          emit(stream.sessionId, 'item', { item });
+        } else if (
+          update.sessionUpdate === 'tool_call_update' &&
+          typeof update.toolCallId === 'string' &&
+          (update.status === 'completed' || update.status === 'failed')
+        ) {
+          const existing = stream.tools.get(update.toolCallId) ?? {
+            id: update.toolCallId,
+            kind: 'tool',
+            name: String(update.title || update.name || 'tool'),
+            input: '{}',
+            result: null,
+            truncated: false,
+          };
+          const { text, cut } = cutToolText(formatToolOutput(update));
+          const item = {
+            ...existing,
+            result: { text, isError: update.status === 'failed' },
+            truncated: existing.truncated || cut,
+          };
+          stream.tools.set(item.id, item);
+          rememberItem(stream, item);
+          emit(stream.sessionId, 'item', { item });
+        }
+      },
+      onDenial: (toolName) => {
+        if (typeof toolName === 'string' && toolName) stream.denials.push(toolName);
+      },
+    };
+    return { stream, callbacks };
+  }
+
+  function finishRunStream(stream, { outcome, reason = null }) {
+    if (!stream || stream.ended) return;
+    stream.ended = true;
+    flushStreamText(stream);
+    emit(stream.sessionId, 'state', {
+      state: 'idle',
+      turn: {
+        outcome,
+        reason,
+        error: null,
+        denials: [...stream.denials],
+        costUsd: null,
+      },
+    });
+  }
 
   function defaultCwd() {
     const preferred = path.join(home, 'pathwise');
@@ -322,7 +484,9 @@ export function createAcpWorkflow({
     };
   }
 
-  function trackRun({ entry, started, finishHandler }) {
+  function trackRun({ entry, started, stream, finishHandler }) {
+    entry.stream = stream;
+    ensureStreamStarted(stream, entry.sessionId);
     runs.set(entry.sessionId, entry);
     started.done.then(
       (res) => {
@@ -331,6 +495,10 @@ export function createAcpWorkflow({
         entry.lastActiveAt = now();
         entry.pid = null;
         entry.cancel = null;
+        finishRunStream(stream, {
+          outcome: res.cancelled ? 'stopped' : 'completed',
+          reason: null,
+        });
         Promise.resolve(
           finishHandler?.({
             sessionId: entry.sessionId,
@@ -351,6 +519,10 @@ export function createAcpWorkflow({
         entry.lastActiveAt = now();
         entry.pid = null;
         entry.cancel = null;
+        finishRunStream(stream, {
+          outcome: isCancel ? 'stopped' : 'failed',
+          reason: isCancel ? null : entry.stopReason,
+        });
         Promise.resolve(
           finishHandler?.({
             sessionId: entry.sessionId,
@@ -388,6 +560,7 @@ export function createAcpWorkflow({
       addDir,
     });
     const launchedAt = now();
+    const { stream, callbacks } = createRunStream({ prompt, isResume: false });
     let entry = null;
     let started;
     try {
@@ -395,6 +568,7 @@ export function createAcpWorkflow({
         ...execOpts,
         cwd,
         prompt,
+        ...callbacks,
         onActivity: () => {
           if (entry) entry.lastActiveAt = now();
         },
@@ -429,7 +603,7 @@ export function createAcpWorkflow({
       cancel: started.cancel,
     };
 
-    trackRun({ entry, started, finishHandler: perCallOnFinish ?? onFinish });
+    trackRun({ entry, started, stream, finishHandler: perCallOnFinish ?? onFinish });
 
     return {
       status: 'delivered',
@@ -485,6 +659,12 @@ export function createAcpWorkflow({
     });
 
     heldSessionIds.add(sessionId);
+    const { stream, callbacks } = createRunStream({
+      sessionId,
+      prompt: notice,
+      isResume: true,
+      prior: existing?.stream ?? null,
+    });
     let entry = null;
     let started;
     try {
@@ -493,6 +673,7 @@ export function createAcpWorkflow({
         cwd: effectiveCwd,
         prompt: notice,
         sessionId,
+        ...callbacks,
         onActivity: () => {
           if (entry) entry.lastActiveAt = now();
         },
@@ -529,7 +710,7 @@ export function createAcpWorkflow({
       cancel: started.cancel,
     };
 
-    trackRun({ entry, started, finishHandler: perCallOnFinish ?? onFinish });
+    trackRun({ entry, started, stream, finishHandler: perCallOnFinish ?? onFinish });
 
     return {
       status: 'delivered',
@@ -678,6 +859,33 @@ export function createAcpWorkflow({
     }
   }
 
+  function subscribe(listener) {
+    if (typeof listener !== 'function') return () => {};
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  }
+
+  function getLiveRun(sessionId) {
+    const entry = runs.get(sessionId);
+    if (!entry || entry.state !== 'working' || !entry.stream) return null;
+    return {
+      sessionId: entry.sessionId,
+      isResume: entry.stream.isResume,
+      items: [...entry.stream.items],
+      truncated: entry.stream.truncated,
+      pendingText: entry.stream.pendingText,
+    };
+  }
+
+  function getRunHistory(sessionId) {
+    const entry = runs.get(sessionId);
+    if (!entry?.stream?.items?.length) return null;
+    return {
+      items: [...entry.stream.items],
+      truncated: entry.stream.truncated,
+    };
+  }
+
   return {
     launch,
     resume,
@@ -687,6 +895,9 @@ export function createAcpWorkflow({
     findSession,
     entries,
     lastActive,
+    subscribe,
+    getLiveRun,
+    getRunHistory,
     close,
   };
 }

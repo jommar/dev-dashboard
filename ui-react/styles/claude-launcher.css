@@ -923,7 +923,12 @@
   color: var(--muted);
   font-family: var(--mono);
   font-size: var(--fs-xs);
+  text-decoration: none;
   overflow-wrap: anywhere;
+}
+a.claude-step-acp:hover {
+  border-color: var(--accent);
+  color: var(--fg);
 }
 .claude-acp {
   display: flex;

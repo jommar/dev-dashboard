@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Run E2E browser tests locally before pushing (removed from GitHub Actions CI).
+# Pass --no-verify to git push to bypass in an emergency.
+npm run test:ui

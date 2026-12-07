@@ -35,7 +35,9 @@ test('Pull Requests directly adopts the shared board shell instead of PR section
 
 test('the board element is memoized independently of countdown ticks and reuses shared scroll preservation', () => {
   const panel = read('panels/PrsPanel.jsx');
-  const memo = panel.match(/const (\w+) = useMemo\(\s*\(\) => \(?\s*<Board\b[\s\S]*?\n {2}\);/);
+  const memo = panel.match(
+    /const (\w+) = useMemo\(\s*\(\) => (?:(?:\{[\s\S]*?\breturn\s*)?\(?\s*)<Board\b[\s\S]*?\n {2}\]\);/,
+  );
   assert.ok(memo, 'the board element, not just its data, is memoized like My Tickets');
   assert.doesNotMatch(memo[0], /\bcountdown\b/, 'clock ticks do not invalidate the board');
   assert.match(

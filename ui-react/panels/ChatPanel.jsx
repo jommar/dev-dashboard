@@ -17,7 +17,7 @@ import {
 import { BOT_STATE_WORDS } from '../../ui/bot-bar.js';
 import { chatHref, costLabel } from '../../ui/chat-stream.js';
 import { tokensLabel } from '../../ui/format-tokens.js';
-import { timeAgo } from '../../ui/dom.js';
+import { copyText, timeAgo } from '../../ui/dom.js';
 import { can, say } from '../../ui/harness.js';
 
 const ANNOUNCEMENTS = {
@@ -149,11 +149,24 @@ function ChatConversation({ active, session, chats, focusOnMount }) {
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [problem, setProblem] = useState('');
+  const [copyState, setCopyState] = useState('');
   const fieldId = useId();
   const reasonId = useId();
   const sendingNow = useRef(false);
+  const copyTimer = useRef(null);
   const field = useRef(null);
   const announcement = useTurnChanges(view, notifyClaudeTicketsChanged);
+
+  useEffect(() => () => clearTimeout(copyTimer.current), []);
+
+  const copyResume = async () => {
+    const command = view?.goTo?.command;
+    if (!command) return;
+    const ok = await copyText(command);
+    setCopyState(ok ? 'Copied' : 'Copy failed');
+    clearTimeout(copyTimer.current);
+    copyTimer.current = setTimeout(() => setCopyState(''), 2000);
+  };
 
   const working = view?.state === 'working';
   const live = view?.live === true;
@@ -303,6 +316,16 @@ function ChatConversation({ active, session, chats, focusOnMount }) {
           <span className="chat-meta" data-testid="chat-usage">
             {tokensLabel(usage)}
           </span>
+        )}
+        {view?.goTo?.command && (
+          <Button
+            className="subtle chat-copy-resume"
+            data-testid="chat-copy-resume"
+            title={view.goTo.command}
+            onClick={copyResume}
+          >
+            {copyState || 'Copy resume'}
+          </Button>
         )}
       </div>
       <p className="sr-only" role="status" aria-live="polite" data-testid="chat-announce">
