@@ -48,6 +48,7 @@ import {
   workflowSteps,
 } from './ClaudeSteps.jsx';
 import { copyText } from '../../ui/dom.js';
+import { chatHref } from '../../ui/chat-stream.js';
 import { answerForOther, parseOptions } from '../../ui/question-options.js';
 import { say } from '../../ui/harness.js';
 import { useClaudeUsage } from '../hooks/useClaudeUsage.js';
@@ -202,7 +203,7 @@ const INDEPENDENT_NOTES = {
   },
 };
 
-function AcpStepBadge({ acpSessions, acpMeta, phase }) {
+function AcpStepBadge({ acpSessions, acpMeta, phase, onClose }) {
   const session = acpSessions?.[phase];
   if (!session) return null;
   const meta = typeof session === 'object' ? session : acpMeta?.[phase];
@@ -210,6 +211,19 @@ function AcpStepBadge({ acpSessions, acpMeta, phase }) {
   const id = typeof session === 'string' ? session : session.sessionId;
   const text = [label, id ? id.slice(0, 8) : ''].filter(Boolean).join(' · ');
   if (!text) return null;
+  if (id) {
+    return (
+      <a
+        className="claude-step-acp"
+        href={chatHref(id)}
+        onClick={onClose}
+        title="Open live ACP chat"
+        data-testid={`claude-step-acp-${phase}`}
+      >
+        {text}
+      </a>
+    );
+  }
   return (
     <span className="claude-step-acp" data-testid={`claude-step-acp-${phase}`}>
       {text}
@@ -231,6 +245,7 @@ function IndependentAction({
   acpMeta,
   onRun,
   onGoTo,
+  onClose,
   ticketKey,
   promptName,
   copyTestId,
@@ -266,7 +281,7 @@ function IndependentAction({
         />
       )}
       {hasSession && <SessionChip phase={phase} onGoTo={onGoTo} />}
-      <AcpStepBadge acpSessions={acpSessions} acpMeta={acpMeta} phase={phase} />
+      <AcpStepBadge acpSessions={acpSessions} acpMeta={acpMeta} phase={phase} onClose={onClose} />
     </span>
   );
 }
@@ -662,6 +677,7 @@ export function ClaudeDialog({
                         acpSessions={entry.acpSessions}
                         acpMeta={entry.acp}
                         phase={step.phase}
+                        onClose={onClose}
                       />
                       <CopyPromptButton
                         ticketKey={ticketKey}
@@ -818,6 +834,7 @@ export function ClaudeDialog({
                     acpMeta={entry.acp}
                     onRun={() => run(() => launch(ticketKey, GROOM, acpOpts))}
                     onGoTo={() => copyCommand('groom')}
+                    onClose={onClose}
                     ticketKey={ticketKey}
                     promptName={GROOM}
                     copyTestId="claude-copy-prompt-groom"
@@ -837,6 +854,7 @@ export function ClaudeDialog({
                     acpMeta={entry.acp}
                     onRun={() => setChecking(true)}
                     onGoTo={() => copyCommand('e2e')}
+                    onClose={onClose}
                   />
                   <IndependentAction
                     label="Request code review"
@@ -850,6 +868,7 @@ export function ClaudeDialog({
                     acpMeta={entry.acp}
                     onRun={() => run(() => launch(ticketKey, REVIEW_REQUEST, acpOpts))}
                     onGoTo={() => copyCommand('reviewRequest')}
+                    onClose={onClose}
                     ticketKey={ticketKey}
                     promptName={REVIEW_REQUEST}
                     copyTestId="claude-copy-prompt-review-request"

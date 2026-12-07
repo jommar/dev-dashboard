@@ -243,16 +243,17 @@ export function createClaudeChat({
   const publicChat = (record) => {
     const working = turns.has(record.id) || starting.has(record.id);
     const isAcp = Boolean(record.acpAgent || record.acpSessionId);
+    const resumeId = record.acpSessionId ?? record.id;
+    const canResumeCli = isAcp
+      ? record.acpAgent === 'claude' && isSessionId(resumeId)
+      : harnessIdOf(record) === harness.id;
     return {
       id: record.id,
       title: record.title,
       state: working ? 'working' : record.lastOutcome === 'failed' ? 'failed' : 'done',
       createdAt: record.createdAt,
       lastActiveAt: record.lastTurnAt,
-      goTo:
-        working || isAcp || harnessIdOf(record) !== harness.id
-          ? null
-          : resumeGoTo(harness.commands, record.id),
+      goTo: working || !canResumeCli ? null : resumeGoTo(harness.commands, resumeId),
       ...(isAcp && {
         acp: {
           agent: record.acpAgent ?? null,
@@ -383,6 +384,17 @@ export function createClaudeChat({
     }
   }
 
+  if (typeof acpWorkflow?.subscribe === 'function') {
+    acpWorkflow.subscribe((sessionId, event, payload) => {
+      if (event === 'state' && payload?.state === 'idle' && payload.turn) {
+        finished.delete(sessionId);
+        finished.set(sessionId, payload.turn);
+        if (finished.size > MAX_FINISHED_TURNS) finished.delete(finished.keys().next().value);
+      }
+      broadcast(sessionId, event, payload);
+    });
+  }
+
   // Starts a stream on `sink` for `session`: `hello` first (the history, then the turn in flight),
   // then every event of the session. Reports the client's drain and departure on the handle.
   async function open({ session, sink }) {
@@ -397,11 +409,23 @@ export function createClaudeChat({
       // the history and the turn's items never overlap or leave a gap.
       for (;;) {
         const turn = turns.get(session);
+        const liveRun =
+          !turn && acpWorkflow?.getLiveRun?.(session) ? acpWorkflow.getLiveRun(session) : null;
         const target = turn?.target ?? (await resolveSession(session));
         const acpHistory = readAcpHistory(session);
-        const history =
-          acpHistory ?? readHistory(await claudeSessions.transcriptFile(session), turn?.historyEnd);
+        let history = acpHistory;
+        if (!history) {
+          if (liveRun && !liveRun.isResume) {
+            history = { items: [], truncated: false };
+          } else {
+            history = readHistory(await claudeSessions.transcriptFile(session), turn?.historyEnd);
+            if (!turn && !liveRun && history.items.length === 0) {
+              history = acpWorkflow?.getRunHistory?.(session) ?? history;
+            }
+          }
+        }
         if (turns.get(session) !== turn) continue;
+        const active = turn ?? liveRun;
         stream.ready = true;
         const acpInfo =
           target.acpAgent || target.record?.acpAgent
@@ -411,22 +435,28 @@ export function createClaudeChat({
                 command: target.acpCommand ?? target.record?.acpCommand ?? null,
               }
             : null;
-        const merged = mergeItems(history.items, turn?.items ?? []);
+        const resumeId = target.acpSessionId ?? target.record?.acpSessionId ?? session;
+        const canResumeCli = acpInfo
+          ? acpInfo.agent === 'claude' && isSessionId(resumeId)
+          : isSessionId(resumeId);
+        const goTo = canResumeCli ? resumeGoTo(harness.commands, resumeId) : null;
+        const merged = mergeItems(history.items, active?.items ?? []);
         const hello = {
           session,
           kind: target.kind,
           title: target.title,
           state:
-            turn || target.entry?.state === 'working' || target.acpWorking ? 'working' : 'idle',
-          live: Boolean(turn),
+            active || target.entry?.state === 'working' || target.acpWorking ? 'working' : 'idle',
+          live: Boolean(active),
           items: merged.items,
-          truncated: history.truncated || Boolean(turn?.truncated) || merged.truncated,
+          truncated: history.truncated || Boolean(active?.truncated) || merged.truncated,
           turn: finished.get(session) ?? null,
+          ...(goTo && { goTo }),
           ...(acpInfo && { acp: acpInfo }),
         };
         if (sink.send('hello', hello) === false) stream.congested = true;
-        if (turn?.pendingText && !stream.congested) {
-          if (sink.send('delta', { text: turn.pendingText }) === false) stream.congested = true;
+        if (active?.pendingText && !stream.congested) {
+          if (sink.send('delta', { text: active.pendingText }) === false) stream.congested = true;
         }
         break;
       }
@@ -948,7 +978,13 @@ export function createClaudeChat({
     if (!acpClient) requireChat();
     requireSession(session);
     const turn = turns.get(session);
-    if (!turn) throw refused('no_turn');
+    if (!turn) {
+      if (acpWorkflow?.isHeld?.(session)) {
+        await acpWorkflow.stop({ sessionId: session });
+        return { ok: true };
+      }
+      throw refused('no_turn');
+    }
     if (!turn.stopped) {
       turn.stopped = true;
       if (typeof turn.cancel === 'function') {

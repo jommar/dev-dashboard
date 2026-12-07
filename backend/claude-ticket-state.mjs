@@ -350,7 +350,11 @@ export function resumeGoTo(commands, sessionId) {
 // attached by its short id; a finished one is resumed (see `resumeGoTo`).
 function goToFor(session, commands, record) {
   if (!session || !KNOWN_STATES.includes(session.state)) return null;
-  if (record?.acpSessionId || session.acp) return null;
+  if (record?.acpSessionId || session.acp) {
+    const agent = record?.acpAgent ?? session.agent;
+    const id = record?.acpSessionId ?? session.sessionId;
+    return agent === 'claude' && isSessionId(id) ? resumeGoTo(commands, id) : null;
+  }
   if (typeof session.pid === 'number' || session.state === 'blocked') {
     const command = isShortId(session.id) ? commands.attach(session.id) : null;
     return command === null ? null : { kind: 'attach', command };

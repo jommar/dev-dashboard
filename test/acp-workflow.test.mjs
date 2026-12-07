@@ -540,3 +540,123 @@ test('HTTP routes wire acpWorkflow across launch/stop and ticket session opening
 
   await post('/api/claude/chat/stop', { session: 'ses_http_wf_1' });
 });
+
+test('live ACP workflow runs stream delta/item/state events to #/chat and support chat stop + Claude resume goTo', async (t) => {
+  const { home, stateDir, promptsDir } = makeEnv(t);
+  const claudeUuid = '11111111-2222-4333-8444-555555555555';
+  let callbacks = null;
+  let resolveDone;
+  let cancelCalled = false;
+  const fakeAcpClient = {
+    async start(opts) {
+      callbacks = opts;
+      opts.onSession?.(claudeUuid);
+      const done = new Promise((r) => {
+        resolveDone = r;
+      });
+      return {
+        sessionId: claudeUuid,
+        pid: 4242,
+        cancel() {
+          cancelCalled = true;
+          resolveDone({
+            sessionId: claudeUuid,
+            text: '',
+            truncated: false,
+            stopReason: 'cancelled',
+            denials: [],
+            cancelled: true,
+          });
+        },
+        done,
+      };
+    },
+  };
+
+  const acpWorkflow = createAcpWorkflow({ acpClient: fakeAcpClient, stateDir, home });
+  const stubSessions = makeStubSessions({ entriesAnswer: [] });
+  const launcher = createClaudeLauncher({
+    claudeSessions: stubSessions,
+    acpWorkflow,
+    stateDir,
+    home,
+    promptsDir,
+    log: () => {},
+  });
+  const chat = createClaudeChat({
+    claudeSessions: stubSessions,
+    acpClient: fakeAcpClient,
+    acpWorkflow,
+    stateDir,
+    home,
+    log: () => {},
+  });
+
+  const launched = await launcher.launch({ key: 'TAP-706', phase: INVESTIGATE });
+  assert.equal(launched.ticket.acpSessions.investigate.sessionId, claudeUuid);
+  assert.deepEqual(launched.ticket.goTo.investigate, {
+    kind: 'resume',
+    command: `cd ~/pathwise && claude --resume ${claudeUuid}`,
+  });
+
+  const received = [];
+  const handle = await chat.open({
+    session: claudeUuid,
+    sink: {
+      send(event, payload) {
+        received.push({ event, payload });
+        return true;
+      },
+    },
+  });
+  t.after(() => handle.close());
+
+  const hello = received.find((e) => e.event === 'hello')?.payload;
+  assert.ok(hello);
+  assert.equal(hello.state, 'working');
+  assert.equal(hello.live, true);
+  assert.deepEqual(hello.goTo, {
+    kind: 'resume',
+    command: `cd ~/pathwise && claude --resume ${claudeUuid}`,
+  });
+  assert.equal(hello.items.length, 1);
+  assert.equal(hello.items[0].kind, 'user');
+
+  // Stream live delta and tool call events without refreshing
+  callbacks.onText('Investigating TAP-706...');
+  callbacks.onUpdate({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'tool_live_1',
+    title: 'Read',
+    rawInput: { path: 'README.md' },
+  });
+  callbacks.onUpdate({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'tool_live_1',
+    status: 'completed',
+    rawOutput: 'ok',
+  });
+
+  assert.ok(
+    received.some((e) => e.event === 'delta' && e.payload.text === 'Investigating TAP-706...'),
+  );
+  assert.ok(
+    received.some(
+      (e) =>
+        e.event === 'item' &&
+        e.payload.item.kind === 'tool' &&
+        e.payload.item.id === 'tool_live_1' &&
+        e.payload.item.result?.text === 'ok',
+    ),
+  );
+
+  // Stop live workflow turn directly from #/chat
+  const stopRes = await chat.stop({ session: claudeUuid });
+  assert.deepEqual(stopRes, { ok: true });
+  assert.equal(cancelCalled, true);
+
+  await new Promise((r) => setTimeout(r, 20));
+  const idleState = received.find((e) => e.event === 'state' && e.payload.state === 'idle');
+  assert.ok(idleState);
+  assert.equal(idleState.payload.turn.outcome, 'stopped');
+});
