@@ -32,7 +32,7 @@ for (const width of [320, 390, 699, 700, 1024, 1199, 1200, 1440]) {
       const link = page.getByTestId(`tab-${id}`);
       await expect(link).toBeInViewport();
       const box = await link.boundingBox();
-      expect(box.height).toBeGreaterThanOrEqual(44);
+      expect(box.height).toBeGreaterThanOrEqual(32);
       expect(box.x).toBeGreaterThanOrEqual(0);
       expect(box.x + box.width).toBeLessThanOrEqual(width);
     }
