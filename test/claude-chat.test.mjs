@@ -1053,3 +1053,305 @@ test('readHistory loads <sessionId>/subagents/agent-*.jsonl and skips live-turn 
   liveStream.handle.close();
   await child.close(0);
 });
+
+async function createAcpChatHarness(t) {
+  const { createClaudeChat } = await import('../backend/claude-chat.mjs');
+  const root = scratchDir(t, 'acp-chat-');
+  const home = path.join(root, 'home');
+  const stateDir = path.join(root, 'claude');
+  fs.mkdirSync(path.join(home, 'pathwise'), { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const turns = [];
+  let seq = 0;
+  const fakeAcpClient = {
+    async start(opts) {
+      seq += 1;
+      const sessionId = opts.sessionId ?? `ses_acp_chat_${seq}`;
+      opts.onSession?.(sessionId);
+      let resolveDone;
+      const done = new Promise((resolve) => {
+        resolveDone = resolve;
+      });
+      const entry = { sessionId, opts, resolveDone };
+      turns.push(entry);
+      return {
+        sessionId,
+        pid: 5000 + seq,
+        cancel: () => {},
+        done,
+      };
+    },
+  };
+
+  const stubSessions = {
+    entries: async () => [],
+    isHeld: () => false,
+    transcriptFile: async () => null,
+  };
+
+  const chat = createClaudeChat({
+    claudeSessions: stubSessions,
+    acpClient: fakeAcpClient,
+    stateDir,
+    home,
+    log: () => {},
+  });
+  t.after(() => chat.close());
+
+  const openRecordingStream = async (session) => {
+    const messages = [];
+    const handle = await chat.open({
+      session,
+      sink: {
+        send(event, payload) {
+          messages.push({ event, payload });
+          return true;
+        },
+        end() {},
+      },
+    });
+    t.after(() => handle.close());
+    return { messages, handle };
+  };
+
+  return { chat, turns, openRecordingStream };
+}
+
+test('ACP metadata: forwards bounded toolKind/locations, streams and flushes agent_thought_chunk, and broadcasts/replays bounded plan', async (t) => {
+  const { chat, turns, openRecordingStream } = await createAcpChatHarness(t);
+
+  const started = await chat.send({
+    message: 'inspect workspace',
+    agent: 'custom',
+    command: 'fake-acp',
+  });
+  const turn = turns[0];
+  const live = await openRecordingStream(started.session);
+  live.messages.length = 0;
+
+  turn.opts.onUpdate({
+    sessionUpdate: 'agent_thought_chunk',
+    content: { type: 'text', text: 'Checking ' },
+  });
+  turn.opts.onUpdate({
+    sessionUpdate: 'agent_thought_chunk',
+    content: { type: 'text', text: 'files...' },
+  });
+
+  assert.deepEqual(
+    live.messages.filter((m) => m.event === 'thought').map((m) => m.payload),
+    [{ text: 'Checking ' }, { text: 'files...' }],
+  );
+
+  const rawLocations = [
+    { path: '/work/a.js', line: 12 },
+    { path: '/work/b.js' },
+    { path: '/work/bad-zero.js', line: 0 },
+    { path: '/work/bad-neg.js', line: -3 },
+    { path: '/work/bad-float.js', line: 2.5 },
+    { path: '' },
+    null,
+    ...Array.from({ length: 22 }, (_, i) => ({ path: `/work/extra-${i + 1}.js`, line: i + 1 })),
+  ];
+  turn.opts.onUpdate({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'tool_meta_1',
+    title: 'Read',
+    kind: 'read',
+    rawInput: { file_path: '/work/a.js' },
+    locations: rawLocations,
+  });
+
+  const emittedItems = live.messages.filter((m) => m.event === 'item').map((m) => m.payload.item);
+  const flushedThought = emittedItems.find(
+    (item) => item.kind === 'thought' && item.text === 'Checking files...',
+  );
+  assert.ok(flushedThought, 'pending thought flushes to a kind: thought item on tool_call');
+
+  const toolItem = emittedItems.find((item) => item.id === 'tool_meta_1');
+  assert.ok(toolItem, 'tool_call emits a tool item');
+  assert.equal(toolItem.toolKind, 'read');
+  assert.ok(Array.isArray(toolItem.locations), 'tool item includes locations array');
+  assert.equal(toolItem.locations.length, 20, 'locations are bounded to at most 20 valid entries');
+  assert.deepEqual(toolItem.locations[0], { path: '/work/a.js', line: 12 });
+  assert.deepEqual(toolItem.locations[1], { path: '/work/b.js' });
+  for (const loc of toolItem.locations) {
+    assert.equal(typeof loc.path, 'string');
+    assert.ok(loc.path.length > 0);
+    if (Object.hasOwn(loc, 'line')) {
+      assert.ok(Number.isInteger(loc.line) && loc.line >= 1, 'line must be a positive integer');
+    }
+  }
+
+  const rawPlanEntries = Array.from({ length: 55 }, (_, i) => ({
+    content: `Step ${i + 1}`,
+    status: i === 0 ? 'completed' : i === 1 ? 'in_progress' : 'pending',
+    priority: i === 0 ? 'high' : i === 1 ? 'medium' : 'low',
+  }));
+  turn.opts.onUpdate({
+    sessionUpdate: 'plan',
+    entries: rawPlanEntries,
+  });
+
+  const planEvents = live.messages.filter((m) => m.event === 'plan').map((m) => m.payload);
+  assert.equal(planEvents.length, 1);
+  assert.equal(planEvents[0].entries.length, 50, 'plan entries are bounded to at most 50');
+  assert.deepEqual(planEvents[0].entries[0], {
+    content: 'Step 1',
+    status: 'completed',
+    priority: 'high',
+  });
+  assert.deepEqual(planEvents[0].entries[1], {
+    content: 'Step 2',
+    status: 'in_progress',
+    priority: 'medium',
+  });
+
+  const reconnectLive = await openRecordingStream(started.session);
+  const liveHello = reconnectLive.messages[0].payload;
+  assert.ok(
+    liveHello.items.some((item) => item.kind === 'thought' && item.text === 'Checking files...'),
+    'hello replays flushed thought item while live',
+  );
+  const replayedTool = liveHello.items.find((item) => item.id === 'tool_meta_1');
+  assert.equal(replayedTool?.toolKind, 'read');
+  assert.equal(replayedTool?.locations?.length, 20);
+  assert.equal(liveHello.plan?.length, 50, 'hello.plan replays bounded plan entries');
+  assert.deepEqual(liveHello.plan?.[0], {
+    content: 'Step 1',
+    status: 'completed',
+    priority: 'high',
+  });
+
+  turn.opts.onUpdate({
+    sessionUpdate: 'agent_thought_chunk',
+    content: { type: 'text', text: 'Final check' },
+  });
+  turn.resolveDone({
+    sessionId: started.session,
+    text: '',
+    truncated: false,
+    stopReason: 'end_turn',
+    denials: [],
+    cancelled: false,
+  });
+  await flush(10);
+
+  assert.ok(
+    live.messages.some(
+      (m) =>
+        m.event === 'item' &&
+        m.payload.item.kind === 'thought' &&
+        m.payload.item.text === 'Final check',
+    ),
+    'trailing thought flushes to a kind: thought item when the turn ends',
+  );
+
+  const afterTurn = await openRecordingStream(started.session);
+  const idleHello = afterTurn.messages[0].payload;
+  assert.ok(
+    idleHello.items.some((item) => item.kind === 'thought' && item.text === 'Checking files...'),
+  );
+  assert.ok(idleHello.items.some((item) => item.kind === 'thought' && item.text === 'Final check'));
+  const persistedTool = idleHello.items.find((item) => item.id === 'tool_meta_1');
+  assert.equal(persistedTool?.toolKind, 'read');
+  assert.equal(persistedTool?.locations?.length, 20);
+});
+
+test('pendingPermissions: list() reports pendingPermissions count only while approvals are pending', async (t) => {
+  const { chat, turns, openRecordingStream } = await createAcpChatHarness(t);
+
+  const idleStarted = await chat.send({
+    message: 'idle chat',
+    agent: 'custom',
+    command: 'fake-acp',
+  });
+  turns[0].resolveDone({
+    sessionId: idleStarted.session,
+    text: 'done',
+    truncated: false,
+    stopReason: 'end_turn',
+    denials: [],
+    cancelled: false,
+  });
+  await flush(10);
+
+  const awaitingStarted = await chat.send({
+    message: 'needs approval',
+    agent: 'custom',
+    command: 'fake-acp',
+  });
+  const live = await openRecordingStream(awaitingStarted.session);
+  const permissionDecision = turns[1].opts.onPermissionRequest({
+    toolCall: { toolCallId: 'tc_perm_1', title: 'Bash', kind: 'execute' },
+    options: [{ optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' }],
+  });
+
+  const pendingEvent = live.messages.find(
+    (m) => m.event === 'permission' && m.payload.status === 'pending',
+  );
+  assert.ok(pendingEvent, 'permission request is broadcast');
+
+  const whilePending = await chat.list();
+  const awaitingChat = whilePending.find((c) => c.id === awaitingStarted.session);
+  const idleChat = whilePending.find((c) => c.id === idleStarted.session);
+  assert.equal(awaitingChat?.pendingPermissions, 1);
+  assert.equal(Object.hasOwn(idleChat, 'pendingPermissions'), false);
+  assert.equal(idleChat?.pendingPermissions, undefined);
+
+  await chat.respondPermission({
+    session: awaitingStarted.session,
+    requestId: pendingEvent.payload.requestId,
+    optionId: 'allow-once',
+  });
+  await permissionDecision;
+
+  const afterResolved = await chat.list();
+  const resolvedChat = afterResolved.find((c) => c.id === awaitingStarted.session);
+  assert.equal(Object.hasOwn(resolvedChat, 'pendingPermissions'), false);
+  assert.equal(resolvedChat?.pendingPermissions, undefined);
+
+  turns[1].resolveDone({
+    sessionId: awaitingStarted.session,
+    text: 'finished',
+    truncated: false,
+    stopReason: 'end_turn',
+    denials: [],
+    cancelled: false,
+  });
+  await flush(10);
+});
+
+test('runningSince: list() exposes ISO timestamp while a run is active and omits it once finished', async (t) => {
+  const { chat, turns } = await createAcpChatHarness(t);
+
+  const started = await chat.send({
+    message: 'run task',
+    agent: 'custom',
+    command: 'fake-acp',
+  });
+
+  const whileRunning = await chat.list();
+  const activeChat = whileRunning.find((c) => c.id === started.session);
+  assert.equal(activeChat?.state, 'working');
+  assert.equal(typeof activeChat?.runningSince, 'string');
+  assert.match(activeChat.runningSince, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+  assert.equal(Number.isNaN(Date.parse(activeChat.runningSince)), false);
+
+  turns[0].resolveDone({
+    sessionId: started.session,
+    text: 'done',
+    truncated: false,
+    stopReason: 'end_turn',
+    denials: [],
+    cancelled: false,
+  });
+  await flush(10);
+
+  const afterFinished = await chat.list();
+  const finishedChat = afterFinished.find((c) => c.id === started.session);
+  assert.equal(finishedChat?.state, 'done');
+  assert.equal(Object.hasOwn(finishedChat, 'runningSince'), false);
+  assert.equal(finishedChat?.runningSince, undefined);
+});

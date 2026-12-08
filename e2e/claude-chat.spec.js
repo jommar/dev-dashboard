@@ -136,7 +136,7 @@ test('scenario 12: a tool call is one collapsible chip, running then done, or fa
     item: { ...tool, result: { text: 'name: dev-dashboard', isError: false } },
   });
   await expect(chip).toHaveAttribute('data-status', 'done');
-  await expect(page.locator('[data-testid^="chat-tool-"]')).toHaveCount(1);
+  await expect(page.locator('details[data-testid^="chat-tool-"]')).toHaveCount(1);
   await expect(chip).toHaveJSProperty('open', false);
 
   await chip.locator('summary').click();
@@ -727,8 +727,7 @@ test('New chat in the drawer works from the keyboard', async ({ page }) => {
   await expect(page.getByTestId('sessions-tab')).toBeFocused();
 });
 
-// The composer's controls float over the top-right corner of the textarea, so the bot bar's strip and
-// the posters along the bottom of the screen never cover them.
+// The composer places its controls in a docked footer bar below the textarea, clear of the bot bar.
 const BOT_TICKETS = {
   'BOT-1': claudeEntry('working', 'running', { phase: 'implement-plan' }),
   'BOT-2': claudeEntry('failed', 'ended_without_flag', { phase: 'implement-plan' }),
@@ -746,7 +745,7 @@ const isOnTop = (locator) =>
   });
 
 for (const width of [1200, 390]) {
-  test(`the composer controls float at the top right of the textarea, clear of the bots, at ${width}px`, async ({
+  test(`the composer footer bar sits below the textarea, clear of the bots, with tab order and slash menu at ${width}px`, async ({
     page,
     dashboard,
   }) => {
@@ -756,50 +755,66 @@ for (const width of [1200, 390]) {
     dashboard.data.claude.activeSprint.keys = Object.keys(BOT_TICKETS);
     dashboard.data.claude.chats = [chatEntry(SESSION, 'working', 1000, 'Busy chat')];
     await page.goto(`/#/chat?session=${SESSION}`);
-    await chatSay(page, SESSION, 'hello', hello({ state: 'working', live: true, items: [USER] }));
+    await chatSay(
+      page,
+      SESSION,
+      'hello',
+      hello({
+        state: 'working',
+        live: true,
+        items: [USER],
+        commands: [{ name: 'plan', description: 'Draft a plan' }],
+      }),
+    );
     // 390px: the one zone keeps four of the five bots and stacks the other in a +N pill.
     const bots = page.locator(
       '[data-testid^="bot-bar-bot-"], [data-testid^="bot-bar-poster-"], [data-testid^="bot-bar-more-"]',
     );
     await expect(bots).toHaveCount(width === 390 ? 9 : 10);
 
+    const footerBar = page.locator('.chat-composer-bar');
     const check = async (control) => {
       const box = await control.boundingBox();
       // A disabled button takes no pointer events, so only an enabled one can be hit.
       const enabled = await control.isEnabled();
       const fieldBox = await composer(page).boundingBox();
-      expect(box.x + box.width, 'inside the textarea, right edge').toBeLessThanOrEqual(
-        fieldBox.x + fieldBox.width,
+      const barBox = await footerBar.boundingBox();
+      expect(barBox.y, 'footer bar sits below the textarea').toBeGreaterThanOrEqual(
+        fieldBox.y + fieldBox.height - 1,
       );
-      expect(box.x, 'in the right half').toBeGreaterThan(fieldBox.x + fieldBox.width / 2);
-      expect(box.y, 'inside the textarea, top edge').toBeGreaterThanOrEqual(fieldBox.y);
-      expect(box.y - fieldBox.y, 'in the first third').toBeLessThanOrEqual(fieldBox.height / 3);
-      expect(box.y + box.height, 'clear of the resize handle').toBeLessThanOrEqual(
-        fieldBox.y + fieldBox.height - 24,
+      expect(overlaps(box, fieldBox), 'control does not overlap the textarea').toBe(false);
+      expect(box.x, 'control starts inside footer bar').toBeGreaterThanOrEqual(barBox.x - 1);
+      expect(box.x + box.width, 'control ends inside footer bar').toBeLessThanOrEqual(
+        barBox.x + barBox.width + 1,
+      );
+      expect(box.y, 'control top inside footer bar').toBeGreaterThanOrEqual(barBox.y - 1);
+      expect(box.y + box.height, 'control bottom inside footer bar').toBeLessThanOrEqual(
+        barBox.y + barBox.height + 1,
       );
       if (enabled) expect(await isOnTop(control), 'nothing lies over it').toBe(true);
       for (const bot of await bots.all()) {
-        expect(overlaps(box, await bot.boundingBox()), 'no bot or poster over it').toBe(false);
+        const botBox = await bot.boundingBox();
+        expect(overlaps(box, botBox), 'no bot or poster over control').toBe(false);
+        expect(overlaps(barBox, botBox), 'no bot or poster over footer bar').toBe(false);
       }
-      // The room for the controls is kept on the right, so the text wraps before them.
-      const paddingRight = await composer(page).evaluate((el) =>
-        parseFloat(getComputedStyle(el).paddingRight),
-      );
-      expect(
-        fieldBox.x + fieldBox.width - paddingRight,
-        'the text area ends before the controls',
-      ).toBeLessThanOrEqual(box.x);
     };
 
-    // Working: the field is read-only, Send waits and Stop is there, both in the corner.
+    // Working: Send and Stop sit in the docked footer bar alongside a mid-turn steering indicator.
     await check(page.getByTestId('chat-send'));
     await check(page.getByTestId('chat-stop'));
+    await expect(page.getByTestId('chat-disabled-reason')).toContainText(/joins this turn/i);
+    await expect(footerBar).toContainText(/steer|mid-turn/i);
     await composer(page).focus();
     await page.keyboard.press('Tab');
     await expect(page.getByTestId('chat-stop'), 'Tab from the field reaches Stop').toBeFocused();
 
-    // Idle with a long message: Send alone, still in the corner, next in the tab order.
+    // Idle: slash autocomplete opens above the composer, and Send stays in the footer bar next in tab order.
     await chatSay(page, SESSION, 'state', { state: 'idle', turn: turn() });
+    await composer(page).fill('/');
+    await expect(page.getByTestId('chat-slash-menu')).toBeVisible();
+    await composer(page).press('Escape');
+    await expect(page.getByTestId('chat-slash-menu')).toHaveCount(0);
+
     await composer(page).fill('a long line of words '.repeat(30));
     await check(page.getByTestId('chat-send'));
     await composer(page).focus();
@@ -1328,21 +1343,19 @@ for (const width of [1200, 390]) {
   });
 }
 
-// The room kept for the controls follows their real height, the box cannot be dragged below a usable
-// text line, and a scrollbar never lies under the controls.
-test('the composer keeps room for the controls, a line of text and a scrollbar', async ({
+// The docked footer bar sits below the textarea so the text column and scrollbar stay unobstructed.
+test('the composer keeps the docked footer bar clear of the textarea and scrollbar', async ({
   page,
 }) => {
   await page.goto(`/#/chat?session=${SESSION}`);
   await chatSay(page, SESSION, 'hello', hello({ items: [USER] }));
   await composer(page).fill('a long line of words '.repeat(60));
   const send = await page.getByTestId('chat-send').boundingBox();
+  const bar = await page.locator('.chat-composer-bar').boundingBox();
+  const field = await composer(page).boundingBox();
   const room = await composer(page).evaluate((el) => {
     const style = getComputedStyle(el);
-    const box = el.getBoundingClientRect();
     return {
-      top: box.top,
-      right: box.right,
       paddingTop: parseFloat(style.paddingTop),
       paddingLeft: parseFloat(style.paddingLeft),
       textAlign: style.textAlign,
@@ -1350,33 +1363,28 @@ test('the composer keeps room for the controls, a line of text and a scrollbar',
       overflows: el.scrollHeight > el.clientHeight,
     };
   });
-  // Text starts at the top left; the controls' room is on the right, and the smallest box holds them.
   expect(room.paddingTop, 'text starts at the top').toBeLessThanOrEqual(16);
   expect(room.paddingLeft, 'text starts at the left').toBeLessThanOrEqual(16);
   expect(['start', 'left']).toContain(room.textAlign);
-  expect(room.minHeight, 'the smallest box holds the controls').toBeGreaterThanOrEqual(
-    send.y + send.height - room.top + 8,
-  );
+  expect(room.minHeight, 'textarea keeps a usable minimum height').toBeGreaterThanOrEqual(24);
   expect(room.overflows, 'the draft overflows the box').toBe(true);
-  // Headless Chromium hides scrollbars, so none can be measured here: the controls must end at least
-  // 16px (a classic scrollbar, 15-17px; the textarea asks for a thin one) inside the right edge.
-  expect(
-    room.right - (send.x + send.width),
-    'the controls end before where a scrollbar sits',
-  ).toBeGreaterThanOrEqual(16);
+  expect(bar.y, 'footer bar sits below the textarea').toBeGreaterThanOrEqual(
+    field.y + field.height - 1,
+  );
+  expect(overlaps(send, field), 'Send never overlaps the textarea or scrollbar').toBe(false);
+  expect(send.y, 'Send sits inside the footer bar').toBeGreaterThanOrEqual(bar.y - 1);
+  expect(send.y + send.height, 'Send fits inside the footer bar').toBeLessThanOrEqual(
+    bar.y + bar.height + 1,
+  );
 });
 
-// The text and the placeholder start at the top left of the box; the room the floating controls need is
-// kept on the right, for every state they can be in (one, two or three of them), and the controls stay
-// inside the box even when it is dragged to its smallest height.
+// Text starts top left and action controls remain docked in the footer bar across every button combination.
 for (const width of [1200, 390]) {
-  test(`the composer text starts top left and wraps before the controls in every state at ${width}px`, async ({
+  test(`the composer text starts top left and controls stay in the docked footer bar in every state at ${width}px`, async ({
     page,
   }) => {
     await page.setViewportSize({ width, height: 800 });
     await page.goto(`/#/chat?session=${SESSION}`);
-    // Idle and empty: Send alone. The placeholder is at the top left (computed padding: a rendered
-    // placeholder position cannot be read back reliably in headless Chromium).
     await chatSay(page, SESSION, 'hello', hello({ items: [USER, ANSWER] }));
     const style = await composer(page).evaluate((el) => {
       const css = getComputedStyle(el);
@@ -1390,81 +1398,100 @@ for (const width of [1200, 390]) {
     expect(style.left, 'text starts at the left').toBeLessThanOrEqual(16);
     expect(['start', 'left']).toContain(style.align);
 
-    const states = {
-      'Send alone': async () => {},
-      'Send and Retry': async () => {
-        await chatSay(page, SESSION, 'state', {
-          state: 'idle',
-          turn: turn({ outcome: 'failed', error: 'Boom' }),
-        });
-        await expect(page.getByTestId('chat-retry')).toBeVisible();
+    const states = [
+      { name: 'Send alone', controls: ['chat-send'], enter: async () => {} },
+      {
+        name: 'Send and Retry',
+        controls: ['chat-send', 'chat-retry'],
+        enter: async () => {
+          await chatSay(page, SESSION, 'state', {
+            state: 'idle',
+            turn: turn({ outcome: 'failed', error: 'Boom' }),
+          });
+          await expect(page.getByTestId('chat-retry')).toBeVisible();
+        },
       },
-      'Send, Retry and Refresh': async () => {
-        await page.evaluate((id) => {
-          const source = window.__dashboardMock.chats.find((it) => it.session === id);
-          source.readyState = 2;
-          source.dispatchEvent(new Event('error'));
-        }, SESSION);
-        await expect(page.getByTestId('chat-refresh')).toBeVisible();
+      {
+        name: 'Send, Retry and Refresh',
+        controls: ['chat-send', 'chat-retry', 'chat-refresh'],
+        enter: async () => {
+          await page.evaluate((id) => {
+            const source = window.__dashboardMock.chats.find((it) => it.session === id);
+            source.readyState = 2;
+            source.dispatchEvent(new Event('error'));
+          }, SESSION);
+          await expect(page.getByTestId('chat-refresh')).toBeVisible();
+        },
       },
-    };
-    for (const [name, enter] of Object.entries(states)) {
+    ];
+    for (const { name, controls, enter } of states) {
       await enter();
       await composer(page).fill('a long line of words without end '.repeat(12));
       const room = await composer(page).evaluate((el) => {
         const box = el.getBoundingClientRect();
-        const actions = document.querySelector('.chat-actions').getBoundingClientRect();
-        el.style.height = '1px'; // dragged to the smallest the box can be
+        const bar = document.querySelector('.chat-composer-bar').getBoundingClientRect();
+        el.style.height = '1px';
         const small = el.getBoundingClientRect();
-        const bottom = document.querySelector('.chat-actions').getBoundingClientRect().bottom;
+        const smallBar = document.querySelector('.chat-composer-bar').getBoundingClientRect();
         el.style.height = '';
         return {
-          textRight: box.right - parseFloat(getComputedStyle(el).paddingRight),
-          controlsLeft: actions.left,
-          controlsRight: actions.right,
-          boxRight: box.right,
-          controlsBottom: bottom,
+          boxBottom: box.bottom,
+          barTop: bar.top,
           smallBottom: small.bottom,
+          smallBarTop: smallBar.top,
           column: box.width - parseFloat(getComputedStyle(el).paddingRight) - 12,
         };
       });
-      expect(room.textRight, `${name}: the text ends before the controls`).toBeLessThanOrEqual(
-        room.controlsLeft,
+      expect(room.barTop, `${name}: footer bar sits below textarea`).toBeGreaterThanOrEqual(
+        room.boxBottom - 1,
       );
-      expect(room.controlsRight, `${name}: clear of a scrollbar`).toBeLessThanOrEqual(
-        room.boxRight - 16,
-      );
-      expect(room.controlsBottom, `${name}: inside the smallest box`).toBeLessThanOrEqual(
-        room.smallBottom,
-      );
+      expect(
+        room.smallBarTop,
+        `${name}: footer bar stays below smallest textarea`,
+      ).toBeGreaterThanOrEqual(room.smallBottom - 1);
       expect(room.column, `${name}: a text column wide enough to write in`).toBeGreaterThanOrEqual(
         120,
       );
+      const barBox = await page.locator('.chat-composer-bar').boundingBox();
+      for (const testId of controls) {
+        const btnBox = await page.getByTestId(testId).boundingBox();
+        expect(btnBox.y, `${name}: ${testId} top inside footer bar`).toBeGreaterThanOrEqual(
+          barBox.y - 1,
+        );
+        expect(
+          btnBox.y + btnBox.height,
+          `${name}: ${testId} bottom inside footer bar`,
+        ).toBeLessThanOrEqual(barBox.y + barBox.height + 1);
+      }
     }
   });
 }
 
-// Headless Chromium cannot emulate `(hover: none)`, so the touch case reads the stylesheet: the room
-// kept under that query is the height base.css gives every button under it.
-test('the room kept for the controls follows the touch button height', async ({ page }) => {
+// Headless Chromium cannot emulate `(hover: none)`, so the touch case verifies base.css enlarges
+// `.btn` under that query and that the docked footer bar accommodates those buttons cleanly.
+test('the composer footer bar buttons keep the touch button height under hover: none', async ({
+  page,
+}) => {
   await page.goto(`/#/chat?session=${SESSION}`);
-  const heights = await page.evaluate(() => {
-    const found = { button: null, room: null };
+  await chatSay(page, SESSION, 'hello', hello({ items: [USER] }));
+  const touchButtonHeight = await page.evaluate(() => {
     for (const sheet of document.styleSheets) {
       for (const rule of sheet.cssRules) {
         if (!(rule instanceof CSSMediaRule) || !rule.conditionText.includes('hover: none'))
           continue;
         for (const inner of rule.cssRules) {
-          if (inner.selectorText === '.btn') found.button = inner.style.minHeight;
-          if (inner.selectorText === '.chat-field')
-            found.room = inner.style.getPropertyValue('--chat-actions-h').trim();
+          if (inner.selectorText === '.btn') return inner.style.minHeight;
         }
       }
     }
-    return found;
+    return null;
   });
-  expect(heights.button, 'base.css makes buttons taller on touch').toBeTruthy();
-  expect(heights.room).toBe(heights.button);
+  expect(touchButtonHeight, 'base.css makes buttons taller on touch').toBeTruthy();
+  const send = page.getByTestId('chat-send');
+  await expect(send).toHaveClass(/\bbtn\b/);
+  const sendBox = await send.boundingBox();
+  const barBox = await page.locator('.chat-composer-bar').boundingBox();
+  expect(barBox.height, 'footer bar fits the button height').toBeGreaterThanOrEqual(sendBox.height);
 });
 
 test('session cost: the head shows the last turn cost only while the chat is idle', async ({
@@ -1844,4 +1871,484 @@ test('inline collapsible subagent tree renders nested live items, toggles collap
   await expect(reloadedTree).toHaveJSProperty('open', false);
   await reloadedTree.locator('> summary').click();
   await expect(reloadedTree.getByTestId('chat-message-sub_a1')).toContainText('src/auth.js');
+});
+
+test('three-pane workbench renders turn-grouped stream and collapsible right inspector across viewports', async ({
+  page,
+  dashboard,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  dashboard.data.claude.chats = [chatEntry(SESSION, 'done', hour, 'Workbench session')];
+  await page.goto(`/#/chat?session=${SESSION}`);
+  await chatSay(
+    page,
+    SESSION,
+    'hello',
+    hello({
+      title: 'Workbench session',
+      items: [
+        USER,
+        {
+          id: 'toolu_wb_1',
+          kind: 'tool',
+          name: 'Read',
+          input: '{"file_path":"package.json"}',
+          result: { text: 'ok', isError: false },
+          truncated: false,
+        },
+        ANSWER,
+        { id: 'u2', kind: 'user', text: 'Verify the lint script too' },
+        { id: 'a2', kind: 'assistant', text: 'Lint runs via `npm run check`.' },
+      ],
+    }),
+  );
+
+  const rail = page.getByTestId('chat-list');
+  const main = page.getByTestId('chat-main');
+  const inspector = page.getByTestId('chat-inspector');
+  await expect(rail).toBeVisible();
+  await expect(main).toBeVisible();
+  await expect(inspector).toBeVisible();
+
+  const railBox = await rail.boundingBox();
+  const mainBox = await main.boundingBox();
+  const inspectorBox = await inspector.boundingBox();
+  expect(railBox.x, 'sessions rail is left of main stream').toBeLessThan(mainBox.x);
+  expect(mainBox.x, 'main stream is left of inspector').toBeLessThan(inspectorBox.x);
+
+  const turns = page.locator('[data-testid^="chat-turn-"]');
+  await expect(turns).toHaveCount(2);
+  await expect(turns.nth(0)).toContainText(USER.text);
+  await expect(turns.nth(0)).toContainText(ANSWER.text);
+  await expect(turns.nth(1)).toContainText('Verify the lint script too');
+  await expect(turns.nth(1)).toContainText('npm run check');
+
+  const toggle = page.getByTestId('chat-inspector-toggle');
+  await toggle.click();
+  await expect(inspector).toBeHidden();
+  await toggle.click();
+  await expect(inspector).toBeVisible();
+
+  await page.setViewportSize({ width: 390, height: 800 });
+  await expect(inspector).toBeHidden();
+  await expect(rail).toBeVisible();
+  await expect(main).toBeVisible();
+  expect(
+    await page.evaluate(() => document.scrollingElement.scrollHeight <= innerHeight),
+    'narrow viewport has zero vertical page overflow',
+  ).toBe(true);
+});
+
+test('tool metadata and inspector surface kind, duration, locations, I/O drill-down, and unified subagent branch', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const metaTool = {
+    id: 'toolu_meta_1',
+    kind: 'tool',
+    name: 'Edit auth middleware',
+    toolName: 'Edit',
+    toolKind: 'edit',
+    locations: [{ path: 'src/auth.js', line: 42 }],
+    input: '{"file_path":"src/auth.js","old_string":"legacy","new_string":"strict"}',
+    result: { text: 'Updated src/auth.js:42 successfully', isError: false },
+    truncated: false,
+    startedAt: '2026-12-08T10:00:00.000Z',
+    endedAt: '2026-12-08T10:00:03.200Z',
+  };
+  const agentTool = {
+    id: 'toolu_agent_meta',
+    kind: 'tool',
+    name: 'Agent',
+    title: 'Audit auth callers',
+    toolName: 'Agent',
+    toolKind: 'other',
+    input: '{"prompt":"Find all verify() callers"}',
+    result: { text: 'Found 3 callers', isError: false },
+    truncated: false,
+    startedAt: '2026-12-08T10:00:04.000Z',
+    endedAt: '2026-12-08T10:00:09.000Z',
+  };
+  const childStep = {
+    id: 'toolu_child_grep',
+    kind: 'tool',
+    name: 'Grep',
+    toolName: 'Grep',
+    toolKind: 'search',
+    locations: [{ path: 'src/routes.js', line: 15 }],
+    input: '{"pattern":"verify"}',
+    result: { text: 'src/routes.js:15', isError: false },
+    truncated: false,
+    parentId: 'toolu_agent_meta',
+  };
+
+  await page.goto(`/#/chat?session=${SESSION}`);
+  await chatSay(
+    page,
+    SESSION,
+    'hello',
+    hello({ items: [USER, metaTool, agentTool, childStep, ANSWER] }),
+  );
+
+  const chip = page.getByTestId('chat-tool-toolu_meta_1');
+  await expect(chip).toContainText(/edit/i);
+  await expect(chip).toContainText(/3(\.2)?s/);
+  await expect(chip).toContainText('src/auth.js');
+
+  await page.getByTestId('chat-tool-inspect-toolu_meta_1').click();
+  const inspector = page.getByTestId('chat-inspector');
+  await expect(inspector).toBeVisible();
+  await expect(inspector).toContainText('Edit auth middleware');
+  await expect(inspector).toContainText('src/auth.js');
+  await expect(inspector).toContainText('legacy');
+  await expect(inspector).toContainText('Updated src/auth.js:42 successfully');
+
+  const treeNode = page.getByTestId('chat-tree-node-toolu_agent_meta');
+  await expect(treeNode).toBeVisible();
+  const subTree = treeNode.getByTestId('chat-subagent-tree-toolu_agent_meta');
+  await expect(subTree).toHaveCount(1);
+  await expect(subTree.locator('> summary')).toContainText(/Audit auth callers|Agent/);
+  await expect(subTree.locator('> summary')).not.toHaveText(/^Subagent\b/i);
+});
+
+test('thoughts and plan render live reasoning, finalized thought blocks, and plan entry statuses', async ({
+  page,
+}) => {
+  await page.goto(`/#/chat?session=${SESSION}`);
+  await chatSay(page, SESSION, 'hello', hello({ state: 'working', live: true, items: [USER] }));
+
+  await chatSay(page, SESSION, 'plan', {
+    entries: [
+      { content: 'Inspect auth middleware', status: 'completed', priority: 'high' },
+      { content: 'Patch token validation', status: 'in_progress', priority: 'high' },
+      { content: 'Run regression tests', status: 'pending', priority: 'medium' },
+    ],
+  });
+
+  const plan = page.getByTestId('chat-plan');
+  await expect(plan).toBeVisible();
+  for (const [label, status] of [
+    ['Inspect auth middleware', 'completed'],
+    ['Patch token validation', 'in_progress'],
+    ['Run regression tests', 'pending'],
+  ]) {
+    const entry = plan.locator('li, [role="listitem"]', { hasText: label });
+    await expect(entry).toBeVisible();
+    await expect
+      .poll(() =>
+        entry.evaluate((el, expected) => {
+          const attr =
+            el.getAttribute('data-status') ||
+            el.querySelector('[data-status]')?.getAttribute('data-status');
+          if (attr === expected) return true;
+          const text = `${el.textContent} ${el.getAttribute('aria-label') ?? ''}`.toLowerCase();
+          return text.includes(expected) || text.includes(expected.replace('_', ' '));
+        }, status),
+      )
+      .toBe(true);
+  }
+
+  await chatSay(page, SESSION, 'thought', { text: 'Checking token expiry ' });
+  await chatSay(page, SESSION, 'thought', { text: 'before editing.' });
+  await expect(page.getByTestId('chat-thought-tail')).toContainText(
+    'Checking token expiry before editing.',
+  );
+
+  await chatSay(page, SESSION, 'item', {
+    item: {
+      id: 'th1',
+      kind: 'thought',
+      text: 'Checking token expiry before editing.',
+    },
+  });
+  await expect(page.getByTestId('chat-thought-tail')).toHaveCount(0);
+
+  const finalized = page.getByTestId('chat-thought-th1');
+  await expect(finalized).toBeVisible();
+  if (await finalized.evaluate((el) => el.tagName === 'DETAILS')) {
+    await finalized.locator('summary').click();
+  }
+  await expect(finalized).toContainText('Checking token expiry before editing.');
+
+  await chatSay(page, SESSION, 'state', { state: 'idle', turn: turn() });
+  await expect(plan).toBeVisible();
+  await expect(finalized).toBeVisible();
+});
+
+test('sessions rail groups Active, Tickets, and Standalone chats, flags pending permissions, and filters by query', async ({
+  page,
+  dashboard,
+}) => {
+  const workingId = '11111111-2222-4333-8444-555555555555';
+  const pendingId = '22222222-3333-4444-8555-666666666666';
+  const ticketId = '33333333-4444-4555-8666-777777777777';
+  const standaloneId = '44444444-5555-4666-8777-888888888888';
+
+  dashboard.data.claude.tickets['BOT-9'] = claudeEntry('done', 'implemented', {
+    phase: 'implement-plan',
+  });
+  dashboard.data.claude.sessionIds = { 'BOT-9': { implement: ticketId } };
+  dashboard.data.claude.lastActive = {
+    'BOT-9': { implement: new Date(Date.now() - hour).toISOString() },
+  };
+  dashboard.data.claude.chats = [
+    chatEntry(workingId, 'working', 5_000, 'Refactor streaming parser'),
+    {
+      ...chatEntry(pendingId, 'working', 10_000, 'Deploy staging hotfix'),
+      pendingPermissions: 1,
+    },
+    chatEntry(standaloneId, 'done', 2 * hour, 'Draft release changelog'),
+  ];
+
+  await page.goto('/#/chat');
+  const rail = page.getByTestId('chat-list');
+  await expect(rail).toBeVisible();
+  await expect(rail).toContainText(/Active/i);
+  await expect(rail).toContainText(/Tickets/i);
+  await expect(rail).toContainText(/Standalone/i);
+
+  await expect(page.getByTestId(`chat-list-item-${workingId}`)).toBeVisible();
+  await expect(page.getByTestId(`chat-list-item-${pendingId}`)).toBeVisible();
+  await expect(page.getByTestId(`chat-list-item-${ticketId}`)).toBeVisible();
+  await expect(page.getByTestId(`chat-list-item-${standaloneId}`)).toBeVisible();
+  await expect(page.getByTestId(`chat-list-item-${pendingId}`)).toContainText(
+    /approval|permission/i,
+  );
+
+  const filter = page.getByTestId('chat-session-filter');
+  await filter.fill('changelog');
+  await expect(page.getByTestId(`chat-list-item-${standaloneId}`)).toBeVisible();
+  await expect(page.getByTestId(`chat-list-item-${workingId}`)).toHaveCount(0);
+  await expect(page.getByTestId(`chat-list-item-${pendingId}`)).toHaveCount(0);
+  await expect(page.getByTestId(`chat-list-item-${ticketId}`)).toHaveCount(0);
+
+  await filter.fill('BOT-9');
+  await expect(page.getByTestId(`chat-list-item-${ticketId}`)).toBeVisible();
+  await expect(page.getByTestId(`chat-list-item-${standaloneId}`)).toHaveCount(0);
+});
+
+test('turn-note banners carry distinct severity and permission dock displays locations and actions', async ({
+  page,
+  dashboard,
+}) => {
+  await page.goto(`/#/chat?session=${SESSION}`);
+  await chatSay(
+    page,
+    SESSION,
+    'hello',
+    hello({
+      items: [USER],
+      turn: turn({ outcome: 'failed', reason: 'api_error', error: 'Upstream 500' }),
+    }),
+  );
+  const note = page.getByTestId('chat-turn-note');
+  await expect(note).toHaveAttribute('data-severity', 'error');
+  await expect(note).toContainText('Upstream 500');
+
+  await chatSay(page, SESSION, 'state', {
+    state: 'idle',
+    turn: turn({ outcome: 'completed', denials: ['Bash'] }),
+  });
+  await expect(note).toHaveAttribute('data-severity', 'warning');
+  await expect(note).toContainText('Bash');
+
+  await chatSay(page, SESSION, 'state', {
+    state: 'idle',
+    turn: turn({ outcome: 'stopped' }),
+  });
+  await expect(note).toHaveAttribute('data-severity', 'info');
+  await expect(note).toContainText(/stopped/i);
+
+  await chatSay(page, SESSION, 'state', { state: 'working', live: true });
+  await chatSay(page, SESSION, 'permission', {
+    requestId: 'perm-loc-1',
+    status: 'pending',
+    toolCall: {
+      toolCallId: 'toolu_loc_1',
+      name: 'Edit',
+      title: 'Update router',
+      kind: 'edit',
+      input: '{"file_path":"src/router.js"}',
+      truncated: false,
+      locations: [{ path: 'src/router.js', line: 28 }],
+    },
+    options: [
+      { optionId: 'allow-once', kind: 'allow_once', name: 'Allow once' },
+      { optionId: 'reject-once', kind: 'reject_once', name: 'Reject once' },
+    ],
+    createdAt: '2026-12-08T10:00:00.000Z',
+  });
+
+  const dock = page.getByTestId('chat-permissions');
+  const card = page.getByTestId('chat-permission-perm-loc-1');
+  await expect(dock).toBeVisible();
+  await expect(card).toContainText('Update router');
+  await expect(card).toContainText('Edit');
+  await expect(card).toContainText('edit');
+  await expect(card).toContainText('src/router.js');
+
+  await page.getByTestId('chat-permission-perm-loc-1-option-allow-once').click();
+  await expect.poll(() => callsTo(dashboard, '/api/claude/chat/permission')).toHaveLength(1);
+  expect(callsTo(dashboard, '/api/claude/chat/permission')[0].body).toEqual({
+    session: SESSION,
+    requestId: 'perm-loc-1',
+    optionId: 'allow-once',
+  });
+
+  await chatSay(page, SESSION, 'permission', {
+    requestId: 'perm-loc-2',
+    status: 'pending',
+    toolCall: {
+      toolCallId: 'toolu_loc_2',
+      name: 'Bash',
+      title: 'Run deploy script',
+      kind: 'execute',
+      input: '{"command":"./deploy.sh"}',
+      truncated: false,
+      locations: [{ path: 'deploy.sh', line: 1 }],
+    },
+    options: [{ optionId: 'allow-2', kind: 'allow_once', name: 'Allow once' }],
+    createdAt: '2026-12-08T10:00:01.000Z',
+  });
+  await page.getByTestId('chat-permission-perm-loc-2-cancel').click();
+  await expect.poll(() => callsTo(dashboard, '/api/claude/chat/permission')).toHaveLength(2);
+  expect(callsTo(dashboard, '/api/claude/chat/permission')[1].body).toEqual({
+    session: SESSION,
+    requestId: 'perm-loc-2',
+    outcome: 'cancelled',
+  });
+});
+
+test('sessions rail displays running status and live elapsed duration for a running session', async ({
+  page,
+  dashboard,
+}) => {
+  const runningId = '55555555-6666-4777-8888-999999999999';
+  const doneId = '66666666-7777-4888-8999-aaaaaaaaaaaa';
+  const runningSince = new Date(Date.now() - 65_000).toISOString();
+
+  dashboard.data.claude.chats = [
+    {
+      ...chatEntry(runningId, 'working', 65_000, 'Long running migration'),
+      runningSince,
+    },
+    chatEntry(doneId, 'done', 5 * 60_000, 'Finished task'),
+  ];
+
+  await page.goto('/#/chat');
+  const runningItem = page.getByTestId(`chat-list-item-${runningId}`);
+  await expect(runningItem).toBeVisible();
+  await expect(runningItem.getByTestId('chat-session-running')).toContainText(/running/i);
+
+  const elapsed = runningItem.getByTestId('chat-session-elapsed');
+  await expect(elapsed).toBeVisible();
+  await expect(elapsed).toHaveText(/^1m \d+s$/);
+  const initialElapsed = await elapsed.textContent();
+  await expect.poll(async () => elapsed.textContent(), { timeout: 3000 }).not.toBe(initialElapsed);
+
+  const doneItem = page.getByTestId(`chat-list-item-${doneId}`);
+  await expect(doneItem).toBeVisible();
+  await expect(doneItem.getByTestId('chat-session-running')).toHaveCount(0);
+  await expect(doneItem.getByTestId('chat-session-elapsed')).toHaveCount(0);
+});
+
+test('workbench header connection health transitions from healthy to degraded and offline', async ({
+  page,
+  context,
+}) => {
+  await page.goto(`/#/chat?session=${SESSION}`);
+  await chatSay(page, SESSION, 'hello', hello({ items: [USER, ANSWER] }));
+
+  const health = page.getByTestId('chat-connection-health');
+  await expect(health).toHaveAttribute('data-health', 'healthy');
+  await expect(health).toContainText(/connected/i);
+
+  await chatSay(page, SESSION, 'error');
+  await expect(health).toHaveAttribute('data-health', 'degraded');
+  await expect(health).toContainText(/reconnecting/i);
+
+  await chatSay(page, SESSION, 'hello', hello({ items: [USER, ANSWER] }));
+  await expect(health).toHaveAttribute('data-health', 'healthy');
+  await expect(health).toContainText(/connected/i);
+
+  await context.setOffline(true);
+  try {
+    await expect(health).toHaveAttribute('data-health', 'offline');
+    await expect(health).toContainText(/offline/i);
+    await expect(page.getByTestId('chat-connection-banner')).toBeVisible();
+  } finally {
+    await context.setOffline(false);
+  }
+
+  await expect(health).toHaveAttribute('data-health', 'healthy');
+  await expect(health).toContainText(/connected/i);
+});
+
+test('background subagent stays running with live elapsed duration while a child tool is still running', async ({
+  page,
+}) => {
+  const parseDurationSeconds = (text) => {
+    const trimmed = String(text ?? '').trim();
+    const minSec = trimmed.match(/^(\d+)m\s+(\d+)s$/);
+    if (minSec) return Number(minSec[1]) * 60 + Number(minSec[2]);
+    const secOnly = trimmed.match(/^(\d+)s$/);
+    if (secOnly) return Number(secOnly[1]);
+    return NaN;
+  };
+
+  const now = Date.now();
+  const parentTool = {
+    id: 'toolu_bg_agent_1',
+    kind: 'tool',
+    name: 'Agent',
+    title: 'Run background audit',
+    toolName: 'Agent',
+    input: '{"prompt":"Audit background jobs","run_in_background":true}',
+    result: { text: 'Async agent launched successfully.', isError: false },
+    status: 'done',
+    truncated: false,
+    startedAt: new Date(now - 30_000).toISOString(),
+    endedAt: new Date(now - 23_000).toISOString(),
+  };
+  const runningChild = {
+    id: 'toolu_bg_child_1',
+    kind: 'tool',
+    name: 'Bash',
+    toolName: 'Bash',
+    input: '{"command":"npm test"}',
+    result: null,
+    status: 'running',
+    truncated: false,
+    startedAt: new Date(now - 22_000).toISOString(),
+    parentId: 'toolu_bg_agent_1',
+  };
+
+  await page.goto(`/#/chat?session=${SESSION}`);
+  await chatSay(
+    page,
+    SESSION,
+    'hello',
+    hello({ state: 'working', live: true, items: [USER, parentTool, runningChild] }),
+  );
+
+  const treeNode = page.getByTestId('chat-tree-node-toolu_bg_agent_1');
+  await expect(treeNode).toBeVisible();
+
+  const parentChip = page.getByTestId('chat-tool-toolu_bg_agent_1');
+  await expect(parentChip).toHaveAttribute('data-status', 'running');
+  await expect(parentChip.locator('> summary')).not.toContainText(/\bdone\b/i);
+  await expect(parentChip.locator('> summary')).not.toContainText(/\b7s\b/);
+
+  const subTree = treeNode.getByTestId('chat-subagent-tree-toolu_bg_agent_1');
+  const summary = subTree.locator('> summary');
+  await expect(summary.locator('[data-status]')).toHaveAttribute('data-status', 'running');
+  await expect(summary).not.toContainText(/\bdone\b/i);
+
+  const elapsed = summary.getByTestId('chat-subagent-elapsed');
+  await expect(elapsed).toBeVisible();
+  await expect(elapsed).not.toHaveText('7s');
+  const elapsedSeconds = parseDurationSeconds(await elapsed.textContent());
+  expect(elapsedSeconds, 'subagent elapsed reflects live runtime, not 7s').toBeGreaterThanOrEqual(
+    25,
+  );
 });

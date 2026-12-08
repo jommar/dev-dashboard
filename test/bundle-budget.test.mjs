@@ -16,8 +16,9 @@ import { build } from 'vite';
 const KIB = 1024;
 // Raised from 640→644 KiB for multi-select Sprint, Team, and Person filters on Home,
 // to 647 KiB for app-wide ACP preference/BotBar/SessionsDrawer/api.js wiring,
-// and to 650 KiB for chat-stream.js reducer/tree updates (shared via App/BotBar) and respondChatPermission in api.js.
-const MAX_INITIAL_RAW = 650 * KIB;
+// to 650 KiB for chat-stream.js reducer/tree updates (shared via App/BotBar) and respondChatPermission in api.js,
+// and to 652 KiB after wiring groupChatTurns from chat-stream.js into ChatTranscript and ChatPanel.
+const MAX_INITIAL_RAW = 652 * KIB;
 // Raised from 200→202 KiB (My Tickets merged PRs, Slack ticket-thread search), 203 KiB for
 // per-PR viewer review indicators on the Pull Requests board, 206 KiB when Releases joined
 // Sprint as a second lazy consumer of useTicketSlackThreads (causing Rolldown to split it into
@@ -38,14 +39,15 @@ const MAX_INITIAL_GZIP = 211 * KIB;
 // to 931 KiB for usageAppUrl Settings field and clickable Sessions drawer token links,
 // to 937 KiB for the lazy ACP prompt section inside ClaudeDialog,
 // to 944 KiB for app-wide ACP agent selection across Dialog, Chat, BotBar, Sessions, E2E/Review/Groom,
-// and to 955 KiB for interactive permission prompts, slash-command autocomplete, and inline subagent trees on #/chat.
-const MAX_TOTAL_RAW = 955 * KIB;
+// to 955 KiB for interactive permission prompts, slash-command autocomplete, and inline subagent trees on #/chat,
+// and to 976 KiB for the lazy three-pane ACP chat workbench and subagent live-status UI.
+const MAX_TOTAL_RAW = 976 * KIB;
 // Raised from 180 KiB for per-PR viewer review background tints in prs.css, to 182 KiB for
 // assignee dividers in releases.css, to 183 KiB for clickable usage-link styles in sessions-drawer.css,
 // to 185 KiB for .claude-acp-* styles in claude-launcher.css, to 187 KiB for ACP styles across
-// claude-launcher.css, sessions-drawer.css, and chat.css, and to 193 KiB for permission cards,
-// slash-command menu, and subagent tree styles in chat.css.
-const MAX_TOTAL_CSS = 193 * KIB;
+// claude-launcher.css, sessions-drawer.css, and chat.css, to 193 KiB for permission cards,
+// slash-command menu, and subagent tree styles in chat.css, and to 205 KiB for three-pane ACP workbench styles in chat.css.
+const MAX_TOTAL_CSS = 205 * KIB;
 // Modules that must load on demand: the five rarely used screens and the two dialogs, plus the
 // markdown renderer both the viewer and the chat pull in.
 const LAZY_MODULES = [

@@ -1,14 +1,15 @@
 // chat-stream.js — this dashboard tab's end of one chat's server-sent events (GET
 // /api/claude/chat/stream?session=<id>).
 //
-// The server speaks six events, always `hello` first: `hello` (the whole chat so far), `item` (a
-// message, tool call, or subagent item, an upsert by id), `delta` (more text of a reply or subagent
-// reply being written), `commands` (available slash commands for the session), `permission` (interactive
-// tool permission request updates), and `state` (a turn starts or ends). `chatReducer` folds each into
-// one view; `createChatStream` is the hello-first client over an EventSource-like. Both are pure of the
-// page: `open` makes the source.
+// The server speaks eight events, always `hello` first: `hello` (the whole chat so far), `item` (a
+// message, thought, tool call, or subagent item, an upsert by id), `delta` (more text of a reply or
+// subagent reply being written), `thought` (more text of live reasoning), `plan` (latest agent plan
+// entries), `commands` (available slash commands for the session), `permission` (interactive tool
+// permission request updates), and `state` (a turn starts or ends). `chatReducer` folds each into
+// one view; `createChatStream` is the hello-first client over an EventSource-like. Both are pure of
+// the page: `open` makes the source.
 
-const KINDS = ['hello', 'item', 'delta', 'state', 'commands', 'permission'];
+const KINDS = ['hello', 'item', 'delta', 'thought', 'plan', 'state', 'commands', 'permission'];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACP_SESSION_ID = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -45,14 +46,19 @@ export function costLabel(cost) {
 // The view after one event, `{ type, data }` (the event's name and its parsed JSON). `view` is null
 // before `hello`, and every other event leaves it null: a stream that has not said hello has said
 // nothing yet. The view is the hello's fields plus `tail` (top-level reply being written),
-// `subagentTails` (live text keyed by `parentId`), `commands` (session slash commands), and
-// `permissions` (pending interactive permission prompts). Never edits `view`.
+// `subagentTails` (live text keyed by `parentId`), `thoughtTail` (live top-level reasoning),
+// `subagentThoughtTails` (live reasoning keyed by `parentId`), `plan` (latest agent plan entries),
+// `commands` (session slash commands), and `permissions` (pending interactive permission prompts).
+// Never edits `view`.
 export function chatReducer(view, { type, data }) {
   if (type === 'hello') {
     return {
       ...data,
       tail: '',
       subagentTails: {},
+      thoughtTail: '',
+      subagentThoughtTails: {},
+      plan: Array.isArray(data.plan) ? data.plan : [],
       commands: Array.isArray(data.commands) ? data.commands : [],
       permissions: Array.isArray(data.pendingPermissions) ? data.pendingPermissions : [],
     };
@@ -66,6 +72,8 @@ export function chatReducer(view, { type, data }) {
         at < 0 ? [...view.items, item] : view.items.map((it, index) => (index === at ? item : it));
       let tail = view.tail;
       let subagentTails = view.subagentTails ?? {};
+      let thoughtTail = view.thoughtTail ?? '';
+      let subagentThoughtTails = view.subagentThoughtTails ?? {};
       if (item.kind === 'assistant') {
         if (item.parentId) {
           if (Object.hasOwn(subagentTails, item.parentId)) {
@@ -76,8 +84,18 @@ export function chatReducer(view, { type, data }) {
         } else {
           tail = '';
         }
+      } else if (item.kind === 'thought') {
+        if (item.parentId) {
+          if (Object.hasOwn(subagentThoughtTails, item.parentId)) {
+            const nextThoughtTails = { ...subagentThoughtTails };
+            delete nextThoughtTails[item.parentId];
+            subagentThoughtTails = nextThoughtTails;
+          }
+        } else {
+          thoughtTail = '';
+        }
       }
-      return { ...view, items, tail, subagentTails };
+      return { ...view, items, tail, subagentTails, thoughtTail, subagentThoughtTails };
     }
     case 'delta': {
       const text = typeof data?.text === 'string' ? data.text : '';
@@ -94,6 +112,26 @@ export function chatReducer(view, { type, data }) {
       }
       return { ...view, tail: view.tail + text };
     }
+    case 'thought': {
+      const text = typeof data?.text === 'string' ? data.text : '';
+      if (!text) return view;
+      if (data.parentId) {
+        const prev = view.subagentThoughtTails ?? {};
+        return {
+          ...view,
+          subagentThoughtTails: {
+            ...prev,
+            [data.parentId]: (prev[data.parentId] ?? '') + text,
+          },
+        };
+      }
+      return { ...view, thoughtTail: (view.thoughtTail ?? '') + text };
+    }
+    case 'plan':
+      return {
+        ...view,
+        plan: Array.isArray(data?.entries) ? data.entries : [],
+      };
     case 'commands':
       return {
         ...view,
@@ -147,6 +185,8 @@ export function chatReducer(view, { type, data }) {
         items: flushed.length ? [...view.items, ...flushed] : view.items,
         tail: '',
         subagentTails: {},
+        thoughtTail: '',
+        subagentThoughtTails: {},
         permissions: [],
       };
     }
@@ -236,6 +276,55 @@ export function buildChatTree(items = [], subagentTails = {}) {
   }
 
   return roots;
+}
+
+function tallyTurnNode(node, turn) {
+  if (!node?.item) return;
+  if (node.item.kind === 'tool') {
+    turn.toolCount += 1;
+    if (node.item.result?.isError) turn.failedToolCount += 1;
+  } else if (node.item.kind === 'subagent') {
+    turn.subagentCount += 1;
+  }
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) tallyTurnNode(child, turn);
+  }
+}
+
+// Partitions root nodes from `buildChatTree` into ordered execution turns without mutating `tree`.
+// Each `user` node opens a new turn; leading non-user nodes form an initial turn with `userNode: null`.
+export function groupChatTurns(tree = []) {
+  if (!Array.isArray(tree) || !tree.length) return [];
+  const turns = [];
+  let current = null;
+  const openTurn = (userNode) => {
+    const turn = {
+      id: userNode?.item?.id || 'turn-initial',
+      userNode,
+      steps: [],
+      assistantNodes: [],
+      toolCount: 0,
+      subagentCount: 0,
+      failedToolCount: 0,
+    };
+    turns.push(turn);
+    current = turn;
+  };
+  for (const node of tree) {
+    if (!node?.item) continue;
+    if (node.item.kind === 'user') {
+      openTurn(node);
+      continue;
+    }
+    if (!current) openTurn(null);
+    if (node.item.kind === 'assistant') {
+      current.assistantNodes.push(node);
+    } else {
+      current.steps.push(node);
+      tallyTurnNode(node, current);
+    }
+  }
+  return turns;
 }
 
 // Opens the source on `listen(fn)` and hands `fn({ type, data })` every event after the first hello (a

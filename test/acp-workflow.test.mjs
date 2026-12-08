@@ -948,3 +948,177 @@ test('claude-chat onSessionTurnState syncs resumed workflow session state back t
   assert.equal(afterDone.groom.acpStopReason, 'end_turn');
   assert.ok(Number.isFinite(afterDone.groom.acpFinishedAt));
 });
+
+test('ACP metadata: acpWorkflow.subscribe forwards toolKind/locations, streams and flushes agent_thought_chunk, and broadcasts/replays plan', async (t) => {
+  const { home, pathwise, stateDir } = makeEnv(t);
+  let callbacks = null;
+  let resolveDone;
+  const fakeAcpClient = {
+    async start(opts) {
+      callbacks = opts;
+      opts.onSession?.('ses_wf_meta_1');
+      return {
+        sessionId: 'ses_wf_meta_1',
+        pid: 4444,
+        cancel: () => {},
+        done: new Promise((resolve) => {
+          resolveDone = resolve;
+        }),
+      };
+    },
+  };
+
+  const acpWorkflow = createAcpWorkflow({ acpClient: fakeAcpClient, stateDir, home });
+  t.after(() => acpWorkflow.close());
+  const stubSessions = makeStubSessions({ entriesAnswer: [] });
+  const chat = createClaudeChat({
+    claudeSessions: stubSessions,
+    acpClient: fakeAcpClient,
+    acpWorkflow,
+    stateDir,
+    home,
+    log: () => {},
+  });
+  t.after(() => chat.close());
+
+  const subEvents = [];
+  const unsubscribe = acpWorkflow.subscribe((sessionId, event, payload) => {
+    subEvents.push({ sessionId, event, payload });
+  });
+  t.after(() => unsubscribe());
+
+  await acpWorkflow.launch({
+    key: 'TAP-790',
+    phase: INVESTIGATE,
+    name: 'TAP-790-investigate',
+    prompt: 'investigate metadata',
+    cwd: pathwise,
+  });
+
+  callbacks.onUpdate({
+    sessionUpdate: 'agent_thought_chunk',
+    content: { type: 'text', text: 'Analyzing ' },
+  });
+  callbacks.onUpdate({
+    sessionUpdate: 'agent_thought_chunk',
+    content: { type: 'text', text: 'workflow' },
+  });
+
+  assert.deepEqual(
+    subEvents
+      .filter((e) => e.sessionId === 'ses_wf_meta_1' && e.event === 'thought')
+      .map((e) => e.payload),
+    [{ text: 'Analyzing ' }, { text: 'workflow' }],
+  );
+
+  const rawLocations = [
+    { path: '/work/app.js', line: 42 },
+    { path: '/work/util.js' },
+    { path: '/work/zero.js', line: 0 },
+    ...Array.from({ length: 22 }, (_, i) => ({ path: `/work/wf-${i + 1}.js`, line: i + 1 })),
+  ];
+  callbacks.onUpdate({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'wf_tool_1',
+    title: 'Read',
+    kind: 'read',
+    rawInput: { file_path: '/work/app.js' },
+    locations: rawLocations,
+  });
+
+  const items = subEvents
+    .filter((e) => e.sessionId === 'ses_wf_meta_1' && e.event === 'item')
+    .map((e) => e.payload.item);
+  assert.ok(
+    items.some((item) => item.kind === 'thought' && item.text === 'Analyzing workflow'),
+    'pending thought flushes to a kind: thought item on tool_call',
+  );
+  const toolItem = items.find((item) => item.id === 'wf_tool_1');
+  assert.ok(toolItem, 'tool_call emits a tool item');
+  assert.equal(toolItem.toolKind, 'read');
+  assert.ok(Array.isArray(toolItem.locations));
+  assert.equal(toolItem.locations.length, 20);
+  assert.deepEqual(toolItem.locations[0], { path: '/work/app.js', line: 42 });
+  assert.deepEqual(toolItem.locations[1], { path: '/work/util.js' });
+  for (const loc of toolItem.locations) {
+    assert.equal(typeof loc.path, 'string');
+    assert.ok(loc.path.length > 0);
+    if (Object.hasOwn(loc, 'line')) {
+      assert.ok(Number.isInteger(loc.line) && loc.line >= 1);
+    }
+  }
+
+  const rawPlanEntries = Array.from({ length: 52 }, (_, i) => ({
+    content: `Workflow step ${i + 1}`,
+    status: i === 0 ? 'in_progress' : 'pending',
+    priority: i === 0 ? 'high' : 'low',
+  }));
+  callbacks.onUpdate({
+    sessionUpdate: 'plan',
+    entries: rawPlanEntries,
+  });
+
+  const planEvents = subEvents
+    .filter((e) => e.sessionId === 'ses_wf_meta_1' && e.event === 'plan')
+    .map((e) => e.payload);
+  assert.equal(planEvents.length, 1);
+  assert.equal(planEvents[0].entries.length, 50);
+  assert.deepEqual(planEvents[0].entries[0], {
+    content: 'Workflow step 1',
+    status: 'in_progress',
+    priority: 'high',
+  });
+
+  const received = [];
+  const handle = await chat.open({
+    session: 'ses_wf_meta_1',
+    sink: {
+      send(event, payload) {
+        received.push({ event, payload });
+        return true;
+      },
+      end() {},
+    },
+  });
+  t.after(() => handle.close());
+
+  const hello = received.find((e) => e.event === 'hello')?.payload;
+  assert.ok(hello);
+  assert.ok(
+    hello.items.some((item) => item.kind === 'thought' && item.text === 'Analyzing workflow'),
+  );
+  const replayedTool = hello.items.find((item) => item.id === 'wf_tool_1');
+  assert.equal(replayedTool?.toolKind, 'read');
+  assert.equal(replayedTool?.locations?.length, 20);
+  assert.equal(hello.plan?.length, 50);
+  assert.deepEqual(hello.plan?.[0], {
+    content: 'Workflow step 1',
+    status: 'in_progress',
+    priority: 'high',
+  });
+
+  callbacks.onUpdate({
+    sessionUpdate: 'agent_thought_chunk',
+    content: { type: 'text', text: 'Done thinking' },
+  });
+  resolveDone({
+    sessionId: 'ses_wf_meta_1',
+    text: '',
+    truncated: false,
+    stopReason: 'end_turn',
+    denials: [],
+    cancelled: false,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.ok(
+    subEvents.some(
+      (e) =>
+        e.sessionId === 'ses_wf_meta_1' &&
+        e.event === 'item' &&
+        e.payload.item.kind === 'thought' &&
+        e.payload.item.text === 'Done thinking',
+    ),
+    'trailing thought flushes to a kind: thought item when workflow turn ends',
+  );
+});

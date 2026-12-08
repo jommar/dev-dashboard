@@ -44,7 +44,13 @@ const MAX_TURN_ITEMS = 500;
 const MAX_TOOL_TEXT = 16 * 1024;
 const MAX_SUBAGENT_TEXT = 64 * 1024;
 const MAX_COMMANDS_PER_SESSION = 200;
+const MAX_TOOL_LOCATIONS = 20;
+const MAX_TOOL_LOCATION_PATH = 1024;
+const MAX_TOOL_KIND = 64;
+const MAX_PLAN_ENTRIES = 50;
 const SUBAGENT_STATUSES = new Set(['running', 'completed', 'failed', 'cancelled', 'disconnected']);
+const PLAN_STATUSES = new Set(['pending', 'in_progress', 'completed']);
+const PLAN_PRIORITIES = new Set(['high', 'medium', 'low']);
 
 function boundCommands(raw) {
   if (!Array.isArray(raw)) return [];
@@ -91,6 +97,53 @@ function normalizeSubagentStatus(status, fallback = 'running') {
   if (lowered === 'done') return 'completed';
   if (lowered === 'error') return 'failed';
   return SUBAGENT_STATUSES.has(lowered) ? lowered : fallback;
+}
+
+export function normalizeToolKind(kind) {
+  return typeof kind === 'string' && kind ? kind.slice(0, MAX_TOOL_KIND) : undefined;
+}
+
+export function normalizeToolLocations(rawLocations) {
+  if (!Array.isArray(rawLocations)) return [];
+  const out = [];
+  for (const loc of rawLocations) {
+    if (!loc || typeof loc !== 'object' || typeof loc.path !== 'string' || !loc.path) continue;
+    const entry = { path: loc.path.slice(0, MAX_TOOL_LOCATION_PATH) };
+    if (Number.isInteger(loc.line) && loc.line >= 1) entry.line = loc.line;
+    out.push(entry);
+    if (out.length >= MAX_TOOL_LOCATIONS) break;
+  }
+  return out;
+}
+
+export function normalizePlanEntries(rawEntries) {
+  if (!Array.isArray(rawEntries)) return [];
+  const out = [];
+  for (const entry of rawEntries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const content = typeof entry.content === 'string' ? entry.content.trim().slice(0, 512) : '';
+    if (!content) continue;
+    const status =
+      typeof entry.status === 'string' && PLAN_STATUSES.has(entry.status)
+        ? entry.status
+        : 'pending';
+    const priority =
+      typeof entry.priority === 'string' && PLAN_PRIORITIES.has(entry.priority)
+        ? entry.priority
+        : undefined;
+    out.push(priority ? { content, status, priority } : { content, status });
+    if (out.length >= MAX_PLAN_ENTRIES) break;
+  }
+  return out;
+}
+
+export function extractThoughtText(update) {
+  if (update?.content?.type === 'text' && typeof update.content.text === 'string') {
+    return update.content.text;
+  }
+  if (typeof update?.content === 'string') return update.content;
+  if (typeof update?.text === 'string') return update.text;
+  return '';
 }
 
 function cutToolText(text) {
@@ -299,6 +352,30 @@ export function createAcpWorkflow({
     }
   }
 
+  function flushStreamThought(stream) {
+    if (!stream.pendingThought) return;
+    const item = { id: randomUUID(), kind: 'thought', text: stream.pendingThought };
+    stream.pendingThought = '';
+    rememberItem(stream, item);
+    emit(stream.sessionId, 'item', { item });
+  }
+
+  function flushSubagentThought(stream, parentId) {
+    if (!parentId) return;
+    const text = stream.pendingSubagentThought.get(parentId);
+    if (!text) return;
+    stream.pendingSubagentThought.delete(parentId);
+    const item = { id: randomUUID(), kind: 'thought', text, parentId };
+    rememberItem(stream, item);
+    emit(stream.sessionId, 'item', { item });
+  }
+
+  function flushAllSubagentThought(stream) {
+    for (const parentId of [...stream.pendingSubagentThought.keys()]) {
+      flushSubagentThought(stream, parentId);
+    }
+  }
+
   function flushStreamText(stream) {
     if (!stream.pendingText) return;
     const item = { id: randomUUID(), kind: 'assistant', text: stream.pendingText };
@@ -343,8 +420,11 @@ export function createAcpWorkflow({
       startedEmitted: false,
       items: prior?.items ? [...prior.items] : [],
       truncated: Boolean(prior?.truncated),
+      pendingThought: '',
+      pendingSubagentThought: new Map(),
       pendingText: '',
       pendingSubagentText: new Map(),
+      plan: Array.isArray(prior?.plan) ? [...prior.plan] : [],
       commands: Array.isArray(prior?.commands) ? [...prior.commands] : [],
       tools: new Map(),
       subagents: new Map(),
@@ -364,6 +444,7 @@ export function createAcpWorkflow({
       onText: (chunk) => {
         if (stream.ended || !chunk) return;
         ensureStreamStarted(stream);
+        flushStreamThought(stream);
         stream.pendingText += chunk;
         emit(stream.sessionId, 'delta', { text: chunk });
       },
@@ -372,6 +453,35 @@ export function createAcpWorkflow({
         ensureStreamStarted(stream);
         const parentId = extractParentId(update, updateSessionId, stream.sessionId);
 
+        if (update.sessionUpdate === 'agent_thought_chunk') {
+          const thoughtText = extractThoughtText(update);
+          if (!thoughtText) return;
+          if (parentId) {
+            const prev = stream.pendingSubagentThought.get(parentId) ?? '';
+            const remaining = MAX_SUBAGENT_TEXT - prev.length;
+            if (remaining > 0) {
+              const chunk = thoughtText.slice(0, remaining);
+              stream.pendingSubagentThought.set(parentId, prev + chunk);
+              emit(stream.sessionId, 'thought', { text: chunk, parentId });
+            }
+          } else {
+            const remaining = MAX_TOOL_TEXT - stream.pendingThought.length;
+            if (remaining > 0) {
+              const chunk = thoughtText.slice(0, remaining);
+              stream.pendingThought += chunk;
+              emit(stream.sessionId, 'thought', { text: chunk });
+            }
+          }
+          return;
+        }
+
+        if (update.sessionUpdate === 'plan' && Array.isArray(update.entries)) {
+          const entries = normalizePlanEntries(update.entries);
+          stream.plan = entries;
+          emit(stream.sessionId, 'plan', { entries });
+          return;
+        }
+
         if (
           parentId &&
           update.sessionUpdate === 'agent_message_chunk' &&
@@ -379,6 +489,7 @@ export function createAcpWorkflow({
           typeof update.content.text === 'string' &&
           update.content.text
         ) {
+          flushSubagentThought(stream, parentId);
           const prev = stream.pendingSubagentText.get(parentId) ?? '';
           const remaining = MAX_SUBAGENT_TEXT - prev.length;
           if (remaining > 0) {
@@ -390,13 +501,20 @@ export function createAcpWorkflow({
         }
 
         if (update.sessionUpdate === 'tool_call' && typeof update.toolCallId === 'string') {
-          if (parentId) flushSubagentText(stream, parentId);
-          else flushStreamText(stream);
+          if (parentId) {
+            flushSubagentThought(stream, parentId);
+            flushSubagentText(stream, parentId);
+          } else {
+            flushStreamThought(stream);
+            flushStreamText(stream);
+          }
           const raw = update.rawInput ?? update.input ?? {};
           const rawStr = typeof raw === 'string' ? raw : JSON.stringify(raw, null, 2);
           const { text, cut } = cutToolText(rawStr);
           const name = String(update.title || update.name || update.kind || 'tool');
           const toolName = update?._meta?.claudeCode?.toolName ?? update?.name ?? undefined;
+          const toolKind = normalizeToolKind(update.kind);
+          const locations = normalizeToolLocations(update.locations);
           const item = {
             id: update.toolCallId,
             kind: 'tool',
@@ -405,6 +523,8 @@ export function createAcpWorkflow({
             result: null,
             truncated: cut,
             ...(typeof toolName === 'string' && toolName ? { toolName } : {}),
+            ...(toolKind && { toolKind }),
+            ...(locations.length > 0 && { locations }),
             ...(parentId && { parentId }),
             startedAt: new Date(now()).toISOString(),
           };
@@ -417,7 +537,10 @@ export function createAcpWorkflow({
         ) {
           const existing = stream.tools.get(update.toolCallId);
           const effectiveParentId = parentId || existing?.parentId || null;
+          const toolKind = normalizeToolKind(update.kind);
+          const locations = normalizeToolLocations(update.locations);
           if (update.status === 'completed' || update.status === 'failed') {
+            flushSubagentThought(stream, update.toolCallId);
             flushSubagentText(stream, update.toolCallId);
             const base = existing ?? {
               id: update.toolCallId,
@@ -430,6 +553,8 @@ export function createAcpWorkflow({
             const { text, cut } = cutToolText(formatToolOutput(update));
             const item = {
               ...base,
+              ...(toolKind && { toolKind }),
+              ...(locations.length > 0 && { locations }),
               ...(effectiveParentId && { parentId: effectiveParentId }),
               result: { text, isError: update.status === 'failed' },
               truncated: base.truncated || cut,
@@ -446,7 +571,13 @@ export function createAcpWorkflow({
                 : typeof update.name === 'string' && update.name
                   ? update.name
                   : null;
-            if (hasRaw || nextName || (effectiveParentId && !existing.parentId)) {
+            if (
+              hasRaw ||
+              nextName ||
+              (effectiveParentId && !existing.parentId) ||
+              (toolKind && toolKind !== existing.toolKind) ||
+              locations.length > 0
+            ) {
               const raw = hasRaw ? (update.rawInput ?? update.input ?? {}) : null;
               const rawStr =
                 raw === null ? null : typeof raw === 'string' ? raw : JSON.stringify(raw, null, 2);
@@ -454,6 +585,8 @@ export function createAcpWorkflow({
               const item = {
                 ...existing,
                 ...(nextName && { name: nextName }),
+                ...(toolKind && { toolKind }),
+                ...(locations.length > 0 && { locations }),
                 ...(cutRes && { input: cutRes.text, truncated: existing.truncated || cutRes.cut }),
                 ...(effectiveParentId && { parentId: effectiveParentId }),
               };
@@ -489,7 +622,10 @@ export function createAcpWorkflow({
           const existing = stream.subagents.get(update.subagentSessionId);
           if (existing) {
             const status = normalizeSubagentStatus(update.state ?? update.status, existing.status);
-            if (status !== 'running') flushSubagentText(stream, existing.id);
+            if (status !== 'running') {
+              flushSubagentThought(stream, existing.id);
+              flushSubagentText(stream, existing.id);
+            }
             const item = { ...existing, status };
             stream.subagents.set(item.id, item);
             rememberItem(stream, item);
@@ -506,7 +642,10 @@ export function createAcpWorkflow({
             update.state ?? update.status,
             existing?.status ?? 'running',
           );
-          if (status !== 'running') flushSubagentText(stream, subId);
+          if (status !== 'running') {
+            flushSubagentThought(stream, subId);
+            flushSubagentText(stream, subId);
+          }
           const item = existing
             ? {
                 ...existing,
@@ -558,6 +697,8 @@ export function createAcpWorkflow({
   function finishRunStream(stream, { outcome, reason = null, error = null }) {
     if (!stream || stream.ended) return;
     stream.ended = true;
+    flushStreamThought(stream);
+    flushAllSubagentThought(stream);
     flushStreamText(stream);
     flushAllSubagentText(stream);
     emit(stream.sessionId, 'state', {
@@ -727,6 +868,7 @@ export function createAcpWorkflow({
         entry.state = res.cancelled ? 'stopped' : 'done';
         entry.stopReason = res.stopReason ?? 'end_turn';
         entry.lastActiveAt = now();
+        entry.runningSince = null;
         entry.pid = null;
         entry.cancel = null;
         finishRunStream(stream, {
@@ -751,6 +893,7 @@ export function createAcpWorkflow({
         entry.stopReason = isCancel ? 'cancelled' : err?.acpReason || 'acp_protocol_error';
         entry.error = isCancel ? null : entry.stopReason;
         entry.lastActiveAt = now();
+        entry.runningSince = null;
         entry.pid = null;
         entry.cancel = null;
         finishRunStream(stream, {
@@ -832,6 +975,7 @@ export function createAcpWorkflow({
       cwd,
       launchedAt,
       startedAt: now(),
+      runningSince: new Date(now()).toISOString(),
       lastActiveAt: now(),
       pid: started.pid,
       state: 'working',
@@ -944,6 +1088,7 @@ export function createAcpWorkflow({
       cwd: effectiveCwd,
       launchedAt: existing?.launchedAt ?? now(),
       startedAt: existing?.startedAt ?? now(),
+      runningSince: new Date(now()).toISOString(),
       lastActiveAt: now(),
       pid: started.pid,
       state: 'working',
@@ -974,6 +1119,7 @@ export function createAcpWorkflow({
       entry.state = 'stopped';
       entry.stopReason = 'cancelled';
       entry.lastActiveAt = now();
+      entry.runningSince = null;
       entry.cancel('user_cancel');
       return { status: 'stopped' };
     }
@@ -1008,6 +1154,9 @@ export function createAcpWorkflow({
       command: entry.command,
       cwd: entry.cwd,
       state: entry.state ?? (entry.acpState === 'stopped' ? 'stopped' : 'done'),
+      ...(entry.state === 'working' && entry.runningSince
+        ? { runningSince: entry.runningSince }
+        : {}),
     };
   }
 
@@ -1036,6 +1185,7 @@ export function createAcpWorkflow({
         state: run.state === 'working' ? 'working' : run.state === 'stopped' ? 'stopped' : 'done',
         status: run.state === 'working' ? 'busy' : null,
         ...(run.state === 'working' && run.pid != null ? { pid: run.pid } : {}),
+        ...(run.state === 'working' && run.runningSince ? { runningSince: run.runningSince } : {}),
       });
     }
 
@@ -1095,6 +1245,7 @@ export function createAcpWorkflow({
       if (entry.state === 'working' && typeof entry.cancel === 'function') {
         entry.state = 'stopped';
         entry.stopReason = 'cancelled';
+        entry.runningSince = null;
         try {
           entry.cancel('shutdown');
         } catch (error) {
@@ -1117,13 +1268,21 @@ export function createAcpWorkflow({
     for (const [parentId, text] of entry.stream.pendingSubagentText) {
       if (text) pendingSubagentText[parentId] = text;
     }
+    const pendingSubagentThought = {};
+    for (const [parentId, text] of entry.stream.pendingSubagentThought) {
+      if (text) pendingSubagentThought[parentId] = text;
+    }
     return {
       sessionId: entry.sessionId,
       isResume: entry.stream.isResume,
+      runningSince: entry.runningSince ?? null,
       items: [...entry.stream.items],
       truncated: entry.stream.truncated,
+      pendingThought: entry.stream.pendingThought,
+      pendingSubagentThought,
       pendingText: entry.stream.pendingText,
       pendingSubagentText,
+      plan: [...(entry.stream.plan ?? [])],
       commands: [...(entry.stream.commands ?? [])],
     };
   }

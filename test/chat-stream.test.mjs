@@ -4,6 +4,7 @@
 // The source is a fake: nothing here touches a network.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as chatStream from '../ui/chat-stream.js';
 import {
   buildChatTree,
   chatReducer,
@@ -378,4 +379,178 @@ test('buildChatTree groups nested subagent items, attaches live tails, synthesiz
   assert.equal(liveOnly.item.kind, 'subagent');
   assert.equal(liveOnly.item.status, 'running');
   assert.equal(liveOnly.tail, 'Fresh subagent');
+});
+
+test('createChatStream forwards thought and plan events only after hello', () => {
+  const source = fakeSource();
+  const stream = createChatStream({ open: () => source });
+  const heard = [];
+  stream.listen((event) => heard.push(event));
+
+  source.say('thought', { text: 'before hello' });
+  source.say('plan', { entries: [{ content: 'Ignored', status: 'pending' }] });
+  assert.deepEqual(heard, []);
+
+  source.say('hello', hello());
+  source.say('thought', { text: 'Checking files' });
+  source.say('plan', { entries: [{ content: 'Read code', status: 'in_progress' }] });
+  assert.deepEqual(heard, [
+    { type: 'hello', data: hello() },
+    { type: 'thought', data: { text: 'Checking files' } },
+    { type: 'plan', data: { entries: [{ content: 'Read code', status: 'in_progress' }] } },
+  ]);
+});
+
+test('chatReducer tracks thought tails by parentId, clears on thought item or idle, without mutating input', () => {
+  assert.equal(say(null, 'thought', { text: 'ignored' }), null);
+
+  let view = frozen(say(null, 'hello', hello({ state: 'working', live: true })));
+  assert.equal(view.thoughtTail, '');
+  assert.deepEqual(view.subagentThoughtTails, {});
+
+  view = frozen(say(view, 'thought', { text: 'First ' }));
+  view = frozen(say(view, 'thought', { text: 'thought' }));
+  view = frozen(say(view, 'thought', { text: 'Sub ', parentId: 'toolu_p1' }));
+  view = frozen(say(view, 'thought', { text: 'idea', parentId: 'toolu_p1' }));
+  view = frozen(say(view, 'thought', { text: 'Other', parentId: 'toolu_p2' }));
+  assert.equal(view.thoughtTail, 'First thought');
+  assert.deepEqual(view.subagentThoughtTails, { toolu_p1: 'Sub idea', toolu_p2: 'Other' });
+
+  // Finalized subagent thought clears only that parentId's live thought tail.
+  view = frozen(
+    say(view, 'item', {
+      item: { id: 'th-sub1', kind: 'thought', text: 'Sub idea', parentId: 'toolu_p1' },
+    }),
+  );
+  assert.equal(view.thoughtTail, 'First thought');
+  assert.deepEqual(view.subagentThoughtTails, { toolu_p2: 'Other' });
+
+  // Finalized top-level thought clears only top-level thoughtTail.
+  view = frozen(
+    say(view, 'item', {
+      item: { id: 'th-1', kind: 'thought', text: 'First thought' },
+    }),
+  );
+  assert.equal(view.thoughtTail, '');
+  assert.deepEqual(view.subagentThoughtTails, { toolu_p2: 'Other' });
+
+  // Idle clears any remaining live thought tails.
+  view = frozen(say(view, 'thought', { text: 'Interrupted' }));
+  const idle = say(view, 'state', {
+    state: 'idle',
+    turn: { outcome: 'stopped', reason: null, error: null, denials: [], costUsd: null },
+  });
+  assert.equal(idle.thoughtTail, '');
+  assert.deepEqual(idle.subagentThoughtTails, {});
+});
+
+test('chatReducer initializes and updates plan from hello and plan events without mutating input', () => {
+  assert.equal(say(null, 'plan', { entries: [{ content: 'No hello', status: 'pending' }] }), null);
+
+  const emptyHello = frozen(say(null, 'hello', hello()));
+  assert.deepEqual(emptyHello.plan, []);
+
+  const initialPlan = [
+    { content: 'Inspect reducer', status: 'completed', priority: 'high' },
+    { content: 'Add tests', status: 'in_progress', priority: 'medium' },
+  ];
+  let view = frozen(say(null, 'hello', hello({ plan: initialPlan })));
+  assert.deepEqual(view.plan, initialPlan);
+
+  const updatedPlan = [
+    { content: 'Inspect reducer', status: 'completed', priority: 'high' },
+    { content: 'Add tests', status: 'completed', priority: 'medium' },
+    { content: 'Run suite', status: 'pending', priority: 'low' },
+  ];
+  view = frozen(say(view, 'plan', { entries: updatedPlan }));
+  assert.deepEqual(view.plan, updatedPlan);
+
+  view = frozen(say(view, 'plan', { entries: [] }));
+  assert.deepEqual(view.plan, []);
+});
+
+test('groupChatTurns partitions tree roots into ordered turns with counts and without mutating input', () => {
+  assert.equal(typeof chatStream.groupChatTurns, 'function');
+  assert.deepEqual(chatStream.groupChatTurns([]), []);
+
+  const items = [
+    { id: 'pre-th', kind: 'thought', text: 'Bootstrapping workflow' },
+    {
+      id: 'pre-t1',
+      kind: 'tool',
+      name: 'Read',
+      input: '{}',
+      result: { text: 'ok', isError: false },
+    },
+    { id: 'pre-a1', kind: 'assistant', text: 'Workflow ready' },
+    { id: 'u1', kind: 'user', text: 'Check tests' },
+    { id: 'th1', kind: 'thought', text: 'Running test suite' },
+    {
+      id: 't1',
+      kind: 'tool',
+      name: 'Bash',
+      input: '{}',
+      result: { text: 'pass', isError: false },
+    },
+    {
+      id: 't2',
+      kind: 'tool',
+      name: 'Bash',
+      input: '{}',
+      result: { text: 'exit 1', isError: true },
+    },
+    { id: 'sub1', kind: 'subagent', name: 'Explorer', task: 'Find failing test', status: 'done' },
+    { id: 'a1', kind: 'assistant', text: 'One test failed.' },
+    { id: 'u2', kind: 'user', text: 'Summarize' },
+    { id: 'a2', kind: 'assistant', text: 'All clear now.' },
+  ];
+
+  const tree = frozen(buildChatTree(items));
+  const turns = chatStream.groupChatTurns(tree);
+
+  assert.equal(turns.length, 3);
+  assert.equal(new Set(turns.map((t) => t.id)).size, 3);
+  for (const turn of turns) {
+    assert.equal(typeof turn.id, 'string');
+    assert.ok(turn.id.length > 0);
+  }
+
+  // Turn 0: leading non-user nodes form an initial turn with userNode: null.
+  assert.equal(turns[0].userNode, null);
+  assert.deepEqual(
+    turns[0].steps.map((n) => n.item.id),
+    ['pre-th', 'pre-t1'],
+  );
+  assert.deepEqual(
+    turns[0].assistantNodes.map((n) => n.item.id),
+    ['pre-a1'],
+  );
+  assert.equal(turns[0].toolCount, 1);
+  assert.equal(turns[0].subagentCount, 0);
+  assert.equal(turns[0].failedToolCount, 0);
+
+  // Turn 1: user prompt + thought/tools/subagent steps + assistant response.
+  assert.equal(turns[1].userNode.item.id, 'u1');
+  assert.deepEqual(
+    turns[1].steps.map((n) => n.item.id),
+    ['th1', 't1', 't2', 'sub1'],
+  );
+  assert.deepEqual(
+    turns[1].assistantNodes.map((n) => n.item.id),
+    ['a1'],
+  );
+  assert.equal(turns[1].toolCount, 2);
+  assert.equal(turns[1].subagentCount, 1);
+  assert.equal(turns[1].failedToolCount, 1);
+
+  // Turn 2: user prompt + direct assistant response with zero steps.
+  assert.equal(turns[2].userNode.item.id, 'u2');
+  assert.deepEqual(turns[2].steps, []);
+  assert.deepEqual(
+    turns[2].assistantNodes.map((n) => n.item.id),
+    ['a2'],
+  );
+  assert.equal(turns[2].toolCount, 0);
+  assert.equal(turns[2].subagentCount, 0);
+  assert.equal(turns[2].failedToolCount, 0);
 });

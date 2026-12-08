@@ -25,6 +25,12 @@ import path from 'node:path';
 import { spawn as spawnDefault } from 'node:child_process';
 import { EARLY_STOP_REASONS, isAcpSessionId } from './acp-client.mjs';
 import { resolveAcpAgent } from './acp-agents.mjs';
+import {
+  extractThoughtText,
+  normalizePlanEntries,
+  normalizeToolKind,
+  normalizeToolLocations,
+} from './acp-workflow.mjs';
 import { fail as tooMany } from './browser-devtools.mjs';
 import { DASHBOARD_DIR, withoutSecrets } from './config.mjs';
 import { newestEntries, writeFileAtomic } from './credentials.mjs';
@@ -125,12 +131,7 @@ function normalizePermissionToolCall(toolCall) {
     input = cut.text;
     truncated = cut.cut;
   }
-  const locations = Array.isArray(toolCall.locations)
-    ? toolCall.locations
-        .filter((loc) => loc && typeof loc.path === 'string' && loc.path)
-        .slice(0, 20)
-        .map((loc) => ({ path: loc.path }))
-    : [];
+  const locations = normalizeToolLocations(toolCall.locations);
   const parentId =
     toolCall._meta?.claudeCode?.parentToolUseId ??
     toolCall.parentToolUseId ??
@@ -360,7 +361,10 @@ export function createClaudeChat({
   }
 
   const publicChat = (record) => {
-    const working = turns.has(record.id) || starting.has(record.id);
+    const turn = turns.get(record.id);
+    const working = Boolean(turn) || starting.has(record.id);
+    const pendingPermissions = turn?.pendingPermissions?.size ?? 0;
+    const runningSince = working ? (turn?.runningSince ?? record.lastTurnAt) : null;
     const isAcp = Boolean(record.acpAgent || record.acpSessionId);
     const resumeId = record.acpSessionId ?? record.id;
     const canResumeCli = isAcp
@@ -373,6 +377,8 @@ export function createClaudeChat({
       createdAt: record.createdAt,
       lastActiveAt: record.lastTurnAt,
       goTo: working || !canResumeCli ? null : resumeGoTo(harness.commands, resumeId),
+      ...(runningSince && { runningSince }),
+      ...(pendingPermissions > 0 && { pendingPermissions }),
       ...(isAcp && {
         acp: {
           agent: record.acpAgent ?? null,
@@ -606,8 +612,8 @@ export function createClaudeChat({
   function broadcast(session, event, payload) {
     for (const stream of streams) {
       if (stream.session !== session || !stream.ready) continue;
-      // A delta is dropped for a client that has not drained; an item or a state is always written.
-      if (event === 'delta' && stream.congested) continue;
+      // Streaming text chunks are dropped for a client that has not drained; items and state are always written.
+      if ((event === 'delta' || event === 'thought') && stream.congested) continue;
       if (stream.sink.send(event, payload) === false) stream.congested = true;
     }
   }
@@ -704,10 +710,27 @@ export function createClaudeChat({
           turn: finished.get(session) ?? null,
           commands,
           pendingPermissions,
+          ...(active?.plan?.length ? { plan: active.plan } : {}),
+          ...(active?.runningSince && { runningSince: active.runningSince }),
           ...(goTo && { goTo }),
           ...(acpInfo && { acp: acpInfo }),
         };
         if (sink.send('hello', hello) === false) stream.congested = true;
+        if (active?.pendingThought && !stream.congested) {
+          if (sink.send('thought', { text: active.pendingThought }) === false) {
+            stream.congested = true;
+          }
+        }
+        if (active?.pendingSubagentThought && !stream.congested) {
+          const subThoughtEntries =
+            active.pendingSubagentThought instanceof Map
+              ? [...active.pendingSubagentThought.entries()]
+              : Object.entries(active.pendingSubagentThought);
+          for (const [parentId, text] of subThoughtEntries) {
+            if (!text || stream.congested) continue;
+            if (sink.send('thought', { text, parentId }) === false) stream.congested = true;
+          }
+        }
         if (active?.pendingText && !stream.congested) {
           if (sink.send('delta', { text: active.pendingText }) === false) stream.congested = true;
         }
@@ -865,6 +888,7 @@ export function createClaudeChat({
       historyEnd,
       priorSubagentMtimes,
       startedAt: now(),
+      runningSince: iso(),
       input: child.stdin,
       items: [],
       truncated: false,
@@ -931,6 +955,31 @@ export function createClaudeChat({
     return DASHBOARD_DIR;
   }
 
+  function flushThought(turn) {
+    if (!turn.pendingThought) return;
+    const item = { id: randomUUID(), kind: 'thought', text: turn.pendingThought };
+    turn.pendingThought = '';
+    remember(turn, item);
+    if (turn.session) broadcast(turn.session, 'item', { item });
+  }
+
+  function flushSubagentThought(turn, parentId) {
+    if (!parentId || !turn.pendingSubagentThought) return;
+    const text = turn.pendingSubagentThought.get(parentId);
+    if (!text) return;
+    turn.pendingSubagentThought.delete(parentId);
+    const item = { id: randomUUID(), kind: 'thought', text, parentId };
+    remember(turn, item);
+    if (turn.session) broadcast(turn.session, 'item', { item });
+  }
+
+  function flushAllSubagentThought(turn) {
+    if (!turn.pendingSubagentThought) return;
+    for (const parentId of [...turn.pendingSubagentThought.keys()]) {
+      flushSubagentThought(turn, parentId);
+    }
+  }
+
   function flushAssistantText(turn) {
     if (!turn.pendingText) return;
     const item = { id: randomUUID(), kind: 'assistant', text: turn.pendingText };
@@ -973,6 +1022,8 @@ export function createClaudeChat({
   function endAcpTurn(turn, { outcome, reason = null, error = null }) {
     if (turn.ended) return;
     turn.ended = true;
+    flushThought(turn);
+    flushAllSubagentThought(turn);
     flushAssistantText(turn);
     flushAllSubagentText(turn);
     cancelPendingPermissions(turn);
@@ -1117,11 +1168,15 @@ export function createClaudeChat({
               acpCommand: effectiveResolved.displayCommand,
             },
         record,
+        runningSince: iso(),
         items: [],
         truncated: false,
+        pendingThought: '',
+        pendingSubagentThought: new Map(),
         pendingText: '',
         pendingSubagentText: new Map(),
         pendingPermissions: new Map(),
+        plan: [],
         commands: initialCommands,
         commandsReceived: false,
         tools: new Map(),
@@ -1219,12 +1274,42 @@ export function createClaudeChat({
           },
           onText: (chunk) => {
             if (turn.ended) return;
+            flushThought(turn);
             turn.pendingText += chunk;
             if (turn.session) broadcast(turn.session, 'delta', { text: chunk });
           },
           onUpdate: (update, updateSessionId) => {
             if (turn.ended || !update || typeof update !== 'object') return;
             const parentId = extractParentId(update, updateSessionId, turn.session);
+
+            if (update.sessionUpdate === 'agent_thought_chunk') {
+              const thoughtText = extractThoughtText(update);
+              if (!thoughtText) return;
+              if (parentId) {
+                const prev = turn.pendingSubagentThought.get(parentId) ?? '';
+                const remaining = MAX_SUBAGENT_TEXT - prev.length;
+                if (remaining > 0) {
+                  const chunk = thoughtText.slice(0, remaining);
+                  turn.pendingSubagentThought.set(parentId, prev + chunk);
+                  if (turn.session) broadcast(turn.session, 'thought', { text: chunk, parentId });
+                }
+              } else {
+                const remaining = MAX_TOOL_TEXT - turn.pendingThought.length;
+                if (remaining > 0) {
+                  const chunk = thoughtText.slice(0, remaining);
+                  turn.pendingThought += chunk;
+                  if (turn.session) broadcast(turn.session, 'thought', { text: chunk });
+                }
+              }
+              return;
+            }
+
+            if (update.sessionUpdate === 'plan' && Array.isArray(update.entries)) {
+              const entries = normalizePlanEntries(update.entries);
+              turn.plan = entries;
+              if (turn.session) broadcast(turn.session, 'plan', { entries });
+              return;
+            }
 
             if (
               parentId &&
@@ -1233,6 +1318,7 @@ export function createClaudeChat({
               typeof update.content.text === 'string' &&
               update.content.text
             ) {
+              flushSubagentThought(turn, parentId);
               const prev = turn.pendingSubagentText.get(parentId) ?? '';
               const remaining = MAX_SUBAGENT_TEXT - prev.length;
               if (remaining > 0) {
@@ -1244,13 +1330,20 @@ export function createClaudeChat({
             }
 
             if (update.sessionUpdate === 'tool_call' && typeof update.toolCallId === 'string') {
-              if (parentId) flushSubagentText(turn, parentId);
-              else flushAssistantText(turn);
+              if (parentId) {
+                flushSubagentThought(turn, parentId);
+                flushSubagentText(turn, parentId);
+              } else {
+                flushThought(turn);
+                flushAssistantText(turn);
+              }
               const raw = update.rawInput ?? update.input ?? {};
               const rawStr = typeof raw === 'string' ? raw : JSON.stringify(raw, null, 2);
               const { text, cut } = cutToolText(rawStr);
               const name = String(update.title || update.name || update.kind || 'tool');
               const toolName = update?._meta?.claudeCode?.toolName ?? update?.name ?? undefined;
+              const toolKind = normalizeToolKind(update.kind);
+              const locations = normalizeToolLocations(update.locations);
               const item = {
                 id: update.toolCallId,
                 kind: 'tool',
@@ -1259,6 +1352,8 @@ export function createClaudeChat({
                 result: null,
                 truncated: cut,
                 ...(typeof toolName === 'string' && toolName ? { toolName } : {}),
+                ...(toolKind && { toolKind }),
+                ...(locations.length > 0 && { locations }),
                 ...(parentId && { parentId }),
                 startedAt: iso(),
               };
@@ -1271,7 +1366,10 @@ export function createClaudeChat({
             ) {
               const existing = turn.tools.get(update.toolCallId);
               const effectiveParentId = parentId || existing?.parentId || null;
+              const toolKind = normalizeToolKind(update.kind);
+              const locations = normalizeToolLocations(update.locations);
               if (update.status === 'completed' || update.status === 'failed') {
+                flushSubagentThought(turn, update.toolCallId);
                 flushSubagentText(turn, update.toolCallId);
                 const base = existing ?? {
                   id: update.toolCallId,
@@ -1284,6 +1382,8 @@ export function createClaudeChat({
                 const { text, cut } = cutToolText(formatToolOutput(update));
                 const item = {
                   ...base,
+                  ...(toolKind && { toolKind }),
+                  ...(locations.length > 0 && { locations }),
                   ...(effectiveParentId && { parentId: effectiveParentId }),
                   result: { text, isError: update.status === 'failed' },
                   truncated: base.truncated || cut,
@@ -1300,7 +1400,13 @@ export function createClaudeChat({
                     : typeof update.name === 'string' && update.name
                       ? update.name
                       : null;
-                if (hasRaw || nextName || (effectiveParentId && !existing.parentId)) {
+                if (
+                  hasRaw ||
+                  nextName ||
+                  (effectiveParentId && !existing.parentId) ||
+                  (toolKind && toolKind !== existing.toolKind) ||
+                  locations.length > 0
+                ) {
                   const raw = hasRaw ? (update.rawInput ?? update.input ?? {}) : null;
                   const rawStr =
                     raw === null
@@ -1312,6 +1418,8 @@ export function createClaudeChat({
                   const item = {
                     ...existing,
                     ...(nextName && { name: nextName }),
+                    ...(toolKind && { toolKind }),
+                    ...(locations.length > 0 && { locations }),
                     ...(cutRes && {
                       input: cutRes.text,
                       truncated: existing.truncated || cutRes.cut,
@@ -1353,7 +1461,10 @@ export function createClaudeChat({
                   update.state ?? update.status,
                   existing.status,
                 );
-                if (status !== 'running') flushSubagentText(turn, existing.id);
+                if (status !== 'running') {
+                  flushSubagentThought(turn, existing.id);
+                  flushSubagentText(turn, existing.id);
+                }
                 const item = { ...existing, status };
                 turn.subagents.set(item.id, item);
                 remember(turn, item);
@@ -1370,7 +1481,10 @@ export function createClaudeChat({
                 update.state ?? update.status,
                 existing?.status ?? 'running',
               );
-              if (status !== 'running') flushSubagentText(turn, subId);
+              if (status !== 'running') {
+                flushSubagentThought(turn, subId);
+                flushSubagentText(turn, subId);
+              }
               const item = existing
                 ? {
                     ...existing,

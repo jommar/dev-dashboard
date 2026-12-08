@@ -140,6 +140,8 @@ export async function installDashboardMocks(context, baseURL, data = dashboardDa
             'tabs',
             'item',
             'delta',
+            'thought',
+            'plan',
             'commands',
             'permission',
             'state',
