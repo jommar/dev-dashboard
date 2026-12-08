@@ -99,8 +99,8 @@ const GOLDEN = [
   ['{name} stopped unexpectedly.', 'Claude stopped unexpectedly.'],
   ['Stopped before {name} finished.', 'Stopped before Claude finished.'],
   [
-    '{name} is replying. Stop the turn to write again.',
-    'Claude is replying. Stop the turn to write again.',
+    '{name} is replying. What you send now joins this turn.',
+    'Claude is replying. What you send now joins this turn.',
   ],
   [
     'Send a message to start a new {name} session. It has no ticket.',

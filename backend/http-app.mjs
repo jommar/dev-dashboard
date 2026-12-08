@@ -1218,6 +1218,8 @@ export function createHttpHandler({ settings, manager, integrations = {} }) {
               ? error.errors || []
               : [],
         ...(code === 'SETUP_REQUIRED' ? { setup: settings.getSetupStatus() } : {}),
+        ...(code === 'CLAUDE_FAILED' &&
+          typeof error.detail === 'string' && { detail: error.detail }),
       });
     }
   };

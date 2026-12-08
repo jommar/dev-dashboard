@@ -23,7 +23,7 @@ import fsDefault from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn as spawnDefault } from 'node:child_process';
-import { isAcpSessionId } from './acp-client.mjs';
+import { EARLY_STOP_REASONS, isAcpSessionId } from './acp-client.mjs';
 import { resolveAcpAgent } from './acp-agents.mjs';
 import { fail as tooMany } from './browser-devtools.mjs';
 import { DASHBOARD_DIR, withoutSecrets } from './config.mjs';
@@ -1022,9 +1022,32 @@ export function createClaudeChat({
     broadcast(turn.session, 'state', { state: 'idle', turn: summary });
   }
 
+  // Adds `message` to a turn that is still running (the agent's steering), shown as a user item at once.
+  async function steerTurn(turn, message) {
+    try {
+      await turn.steer(message);
+    } catch {
+      throw refused('chat_busy');
+    }
+    const item = { id: randomUUID(), kind: 'user', text: message };
+    remember(turn, item);
+    broadcast(turn.session, 'item', { item });
+    return { ok: true, session: turn.session, chat: turn.record ? publicChat(turn.record) : null };
+  }
+
   async function sendAcp({ message, session, agent, command }) {
     const resolvedAgent = resolveAcpAgent({ agent, command }, { fs });
     const resumingExisting = session !== undefined;
+    const live = resumingExisting ? turns.get(session) : null;
+    if (live && !live.ended && typeof live.steer === 'function') {
+      return steerTurn(live, message);
+    }
+    if (resumingExisting && !live && !starting.has(session) && acpWorkflow?.isHeld?.(session)) {
+      if (typeof acpWorkflow.steer === 'function') {
+        await acpWorkflow.steer({ sessionId: session, message });
+        return { ok: true, session, chat: null };
+      }
+    }
     if (resumingExisting && (turns.has(session) || starting.has(session))) {
       throw refused('chat_busy');
     }
@@ -1237,6 +1260,7 @@ export function createClaudeChat({
                 truncated: cut,
                 ...(typeof toolName === 'string' && toolName ? { toolName } : {}),
                 ...(parentId && { parentId }),
+                startedAt: iso(),
               };
               turn.tools.set(item.id, item);
               remember(turn, item);
@@ -1263,6 +1287,7 @@ export function createClaudeChat({
                   ...(effectiveParentId && { parentId: effectiveParentId }),
                   result: { text, isError: update.status === 'failed' },
                   truncated: base.truncated || cut,
+                  endedAt: iso(),
                 };
                 turn.tools.set(item.id, item);
                 remember(turn, item);
@@ -1402,12 +1427,16 @@ export function createClaudeChat({
           reason: err?.acpReason || 'spawn_failed',
           session: (session ?? 'new').slice(0, 8),
         });
-        throw failed(err?.acpReason === 'timed_out' ? 'timed_out' : 'spawn_failed');
+        throw failed(
+          err?.acpReason === 'timed_out' ? 'timed_out' : 'spawn_failed',
+          err?.agentMessage,
+        );
       }
 
       const id = session ?? started.sessionId;
       turn.session = id;
       turn.cancel = started.cancel;
+      turn.steer = started.canSteer ? started.steer : null;
 
       if (!resumingExisting) {
         record = {
@@ -1453,6 +1482,7 @@ export function createClaudeChat({
         (res) => {
           endAcpTurn(turn, {
             outcome: res?.cancelled ? 'stopped' : 'completed',
+            reason: EARLY_STOP_REASONS.has(res?.stopReason) ? res.stopReason : null,
           });
         },
         (err) => {
@@ -1462,7 +1492,7 @@ export function createClaudeChat({
             endAcpTurn(turn, {
               outcome: 'failed',
               reason: err?.acpReason || 'acp_protocol_error',
-              error: null,
+              error: err?.agentMessage ?? null,
             });
           }
         },

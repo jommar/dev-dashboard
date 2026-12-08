@@ -53,6 +53,13 @@
 .chat-list-item:hover {
   box-shadow: inset 0 0 0 1px var(--support);
 }
+.chat-list-item[data-state='working'] {
+  background: color-mix(in srgb, var(--support) 12%, var(--panel-2));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--support) 55%, var(--border));
+}
+.chat-list-item[data-state='working'] .chat-list-meta {
+  color: var(--support);
+}
 .chat-list-item[aria-current='page'] {
   box-shadow: inset 3px 0 0 var(--support);
 }
@@ -232,6 +239,10 @@
   gap: var(--s1);
   min-width: 0;
 }
+.chat-message[data-kind='assistant']:not([data-subagent='true']) {
+  align-self: flex-start;
+  max-width: min(80%, 90ch);
+}
 .chat-message[data-kind='user'] {
   align-self: flex-end;
   max-width: min(80%, 70ch);
@@ -399,6 +410,11 @@
 }
 .chat-subagent-count {
   color: var(--fg-muted);
+}
+.chat-subagent-elapsed {
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 .chat-subagent-status {
   margin-left: auto;
@@ -668,7 +684,8 @@
   .chat-list {
     max-height: 144px;
   }
-  .chat-message[data-kind='user'] {
+  .chat-message[data-kind='user'],
+  .chat-message[data-kind='assistant']:not([data-subagent='true']) {
     max-width: 100%;
   }
   .chat-tree-node > .chat-subagent-tree {

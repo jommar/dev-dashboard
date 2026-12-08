@@ -7,13 +7,15 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'rea
 import { MarkdownView } from './MarkdownView.jsx';
 import { Button } from './Primitives.jsx';
 import { useHarness } from '../lib/harness-context.js';
-import { buildChatTree } from '../../ui/chat-stream.js';
+import { buildChatTree, elapsedLabel } from '../../ui/chat-stream.js';
 import { copyText } from '../../ui/dom.js';
 
 // How long "Copied" shows on a copy button.
 const COPIED_MS = 2000;
 // How close to the end the reader must be for the log to keep following new output.
 const FOLLOW_SLACK_PX = 24;
+// How often a running subagent's time is redrawn.
+const ELAPSED_TICK_MS = 1000;
 
 // `label` is the visible word; `name` is the longer accessible name that starts with it, left off while
 // the word says "Copied" or "Copy failed" so a screen reader hears the outcome.
@@ -120,10 +122,28 @@ function ChatTail({ text, parentId }) {
   );
 }
 
+// How long a subagent has run: a fixed time once `endedAt` is known, otherwise counting up every second
+// (only this span re-renders). Nothing when the item has no start time (older history).
+function SubagentElapsed({ startedAt, endedAt }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!startedAt || endedAt) return undefined;
+    const timer = setInterval(() => setNow(Date.now()), ELAPSED_TICK_MS);
+    return () => clearInterval(timer);
+  }, [startedAt, endedAt]);
+  const label = startedAt ? elapsedLabel(startedAt, endedAt, now) : '';
+  if (!label) return null;
+  return (
+    <span className="chat-subagent-elapsed" data-testid="chat-subagent-elapsed">
+      {label}
+    </span>
+  );
+}
+
 function SubagentBranch({ node, label, task, status }) {
-  // Controlled React state initialized to true so nested subagent activity is visible inline on
-  // initial mount (live or reloaded) and preserves user toggle state across streaming updates.
-  const [expanded, setExpanded] = useState(true);
+  // Starts collapsed so a long subagent does not bury the conversation; the summary keeps its step
+  // count, time and status in view, and the user's toggle survives streaming updates.
+  const [expanded, setExpanded] = useState(false);
   const count = node.children.length;
   const countLabel =
     count > 0
@@ -141,6 +161,7 @@ function SubagentBranch({ node, label, task, status }) {
         <span className="chat-subagent-label">{label}</span>
         {task && <span className="chat-subagent-task">{task}</span>}
         <span className="chat-subagent-count">{countLabel}</span>
+        <SubagentElapsed startedAt={node.item.startedAt} endedAt={node.item.endedAt} />
         <span className="chat-subagent-status" data-status={status}>
           {status}
         </span>

@@ -34,7 +34,13 @@ function resultText(content) {
   return NON_TEXT_RESULT;
 }
 
-function toolItem({ id, name, input, parentId = null }) {
+// A transcript record's time as ISO text, or null when it has none that parses.
+function stampOf(value) {
+  const ms = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function toolItem({ id, name, input, parentId = null, startedAt = null }) {
   const { text, cut } = cutText(JSON.stringify(input ?? {}, null, 2));
   return {
     id,
@@ -44,21 +50,24 @@ function toolItem({ id, name, input, parentId = null }) {
     result: null,
     truncated: cut,
     ...(parentId && { parentId }),
+    ...(startedAt && { startedAt }),
   };
 }
 
-// The same tool item once its result is known.
-function withResult(item, block) {
+// The same tool item once its result is known (`endedAt`: when, if the record says).
+function withResult(item, block, endedAt = null) {
   const { text, cut } = cutText(resultText(block.content));
   return {
     ...item,
     result: { text, isError: block.is_error === true },
     truncated: item.truncated || cut,
+    ...(endedAt && { endedAt }),
   };
 }
 
 // The items of one assistant message: its text, and each tool call (a thinking block is nothing).
-function itemsOfAssistant({ message, uuid }, parentId = null) {
+function itemsOfAssistant({ message, uuid, timestamp }, parentId = null) {
+  const startedAt = stampOf(timestamp);
   const content = Array.isArray(message?.content) ? message.content : [];
   const items = [];
   for (const block of content) {
@@ -71,7 +80,13 @@ function itemsOfAssistant({ message, uuid }, parentId = null) {
       });
     } else if (block?.type === 'tool_use' && typeof block.id === 'string') {
       items.push(
-        toolItem({ id: block.id, name: String(block.name), input: block.input, parentId }),
+        toolItem({
+          id: block.id,
+          name: String(block.name),
+          input: block.input,
+          parentId,
+          startedAt,
+        }),
       );
     }
   }
@@ -221,7 +236,7 @@ function parseBranchItems(branch, defaultParentId = null) {
       for (const block of resultBlocks(line)) {
         const tool = tools.get(block.tool_use_id);
         if (tool) {
-          const updated = withResult(tool, block);
+          const updated = withResult(tool, block, stampOf(line.timestamp));
           const idx = items.indexOf(tool);
           if (idx !== -1) items[idx] = updated;
           tools.set(updated.id, updated);

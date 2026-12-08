@@ -21,6 +21,19 @@ export const chatSessionFromQuery = (query) => {
   return ACP_SESSION_ID.test(session) && !session.includes('..') ? session : null;
 };
 
+// How long a subagent ran, from its tool item's ISO `startedAt` to `endedAt` (or `now`, in ms, while it
+// runs): "42s", "4m 12s", "1h 3m". Empty when there is no usable start.
+export function elapsedLabel(startedAt, endedAt, now = Date.now()) {
+  const start = Date.parse(startedAt);
+  const end = endedAt ? Date.parse(endedAt) : now;
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return '';
+  const seconds = Math.max(0, Math.floor((end - start) / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
+  return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+}
+
 // The line the Chat head shows for a turn's `costUsd`, which the CLI reports as the session's total so
 // far (cumulative, not this turn's). Empty for anything that is not a finite, non-negative number, so
 // a chat this process has not run a turn on shows nothing.

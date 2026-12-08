@@ -26,6 +26,7 @@ const ERROR_MESSAGES = {
   timed_out: 'ACP agent timed out.',
   acp_cancelled: 'ACP request cancelled.',
   acp_protocol_error: 'ACP protocol error.',
+  steer_unsupported: 'ACP agent cannot take a message mid-turn.',
 };
 
 export function isAcpSessionId(value) {
@@ -41,6 +42,28 @@ function acpError(reason, extra = {}) {
     acpReason: reason,
     ...extra,
   });
+}
+
+const MAX_AGENT_MESSAGE_CHARS = 500;
+
+// Stop reasons that end a turn without the agent finishing its answer: the turn still completes,
+// but the app says why it ended.
+export const EARLY_STOP_REASONS = new Set(['refusal', 'max_tokens', 'max_turn_requests']);
+
+// The words of a JSON-RPC error the agent sent, for the app to show (never logged): control
+// characters become spaces, runs of space collapse, and the text is capped. Null when there are none.
+export function agentErrorText(error) {
+  const raw = typeof error?.message === 'string' ? error.message : '';
+  const kind = typeof error?.data?.errorKind === 'string' ? error.data.errorKind : '';
+  const text = raw
+    .replace(/\p{Cc}+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const words = text || (kind ? kind.replaceAll('_', ' ') : '');
+  if (!words) return null;
+  return words.length > MAX_AGENT_MESSAGE_CHARS
+    ? `${words.slice(0, MAX_AGENT_MESSAGE_CHARS - 1)}…`
+    : words;
 }
 
 function toolNameOf(toolCall) {
@@ -351,7 +374,7 @@ export function createAcpClient({
         if (!entry) return;
         pendingRequests.delete(msg.id);
         if (Object.hasOwn(msg, 'error') && msg.error !== undefined) {
-          entry.reject(acpError('acp_protocol_error'));
+          entry.reject(acpError('acp_protocol_error', { agentMessage: agentErrorText(msg.error) }));
         } else {
           entry.resolve(msg.result);
         }
@@ -748,10 +771,23 @@ export function createAcpClient({
       })
       .finally(cleanup);
 
+    // Adds a message to the running turn (`_session/steering`), when the agent says it can.
+    const canSteer = init?._meta?.steering?.supported === true;
+    const steer = (text) => {
+      if (!canSteer) return Promise.reject(acpError('steer_unsupported'));
+      if (typeof text !== 'string' || !text) return Promise.reject(acpError('acp_protocol_error'));
+      return request('_session/steering', {
+        sessionId: activeSessionId,
+        prompt: [{ type: 'text', text }],
+      });
+    };
+
     return {
       sessionId: activeSessionId,
       pid: child.pid ?? null,
       cancel: (reason = 'user_cancel') => terminate('acp_cancelled', reason),
+      canSteer,
+      steer,
       done,
     };
   }

@@ -822,7 +822,17 @@ chat facet) and `ui/chat-stream.js` (the client reducer).
   never show in another. Do not replace the key with an effect that resets pieces of state. The stream is
   one `EventSource`, open only while the Chat screen is active and shows a session (`useChatSession`), and
   deltas are batched per animation frame.
-- **The composer is `readOnly` plus `aria-disabled`, never `disabled`, while a turn works.** A natively
+- **A live turn takes a message mid-turn.** While the chat's own turn (or a workflow run it shows) works,
+  Send steers the message into it (`_session/steering`, only when the agent's initialize reply has
+  `_meta.steering.supported`; `steer()` in `acp-client.mjs`, `steerTurn` in `claude-chat.mjs`, `steer` in
+  `acp-workflow.mjs`) and the server adds the user item; no steering means `chat_busy` as before. A failed
+  ACP turn's `turn.error` is the agent's own words (`agentErrorText`, `err.agentMessage`, never `message`,
+  so never logged), a refused send or ACP prompt carries them as the envelope's `detail` (`CLAUDE_FAILED`
+  only), and a completed turn ended by `refusal`, `max_tokens` or `max_turn_requests`
+  (`EARLY_STOP_REASONS`) has it as `turn.reason`. Tool items carry optional ISO `startedAt` / `endedAt`;
+  subagent trees start collapsed and show their run time.
+- **The composer is `readOnly` plus `aria-disabled`, never `disabled`, while it waits** (sending,
+  loading, a session working outside the chat). A natively
   disabled textarea drops the writer's focus, and the reason (`chat-disabled-reason`, tied by
   `aria-describedby`) is always shown in words. Send is disabled with it. Stop shows only while `live`; a
   session running outside the chat has no Stop and gets Refresh instead. A refused send or stop is worded

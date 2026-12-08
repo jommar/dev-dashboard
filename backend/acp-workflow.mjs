@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import fsDefault from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createAcpClient, isAcpSessionId } from './acp-client.mjs';
+import { EARLY_STOP_REASONS, createAcpClient, isAcpSessionId } from './acp-client.mjs';
 import { resolveAcpAgent } from './acp-agents.mjs';
 import { defaultClaudeLog } from './claude-log.mjs';
 import {
@@ -406,6 +406,7 @@ export function createAcpWorkflow({
             truncated: cut,
             ...(typeof toolName === 'string' && toolName ? { toolName } : {}),
             ...(parentId && { parentId }),
+            startedAt: new Date(now()).toISOString(),
           };
           stream.tools.set(item.id, item);
           rememberItem(stream, item);
@@ -432,6 +433,7 @@ export function createAcpWorkflow({
               ...(effectiveParentId && { parentId: effectiveParentId }),
               result: { text, isError: update.status === 'failed' },
               truncated: base.truncated || cut,
+              endedAt: new Date(now()).toISOString(),
             };
             stream.tools.set(item.id, item);
             rememberItem(stream, item);
@@ -553,7 +555,7 @@ export function createAcpWorkflow({
     return { stream, callbacks };
   }
 
-  function finishRunStream(stream, { outcome, reason = null }) {
+  function finishRunStream(stream, { outcome, reason = null, error = null }) {
     if (!stream || stream.ended) return;
     stream.ended = true;
     flushStreamText(stream);
@@ -563,7 +565,7 @@ export function createAcpWorkflow({
       turn: {
         outcome,
         reason,
-        error: null,
+        error,
         denials: [...stream.denials],
         costUsd: null,
       },
@@ -695,6 +697,27 @@ export function createAcpWorkflow({
     };
   }
 
+  // Adds the user's message to a run that is still working, through the agent's steering. Refuses
+  // `session_running` when the run cannot take one (no steering, or not working any more).
+  async function steer({ sessionId, message }) {
+    const entry = runs.get(sessionId);
+    if (!entry || entry.state !== 'working' || typeof entry.steer !== 'function') {
+      throw Object.assign(new Error('Claude action refused.'), {
+        code: 'CLAUDE_REFUSED',
+        status: 409,
+        errors: ['session_running'],
+      });
+    }
+    await entry.steer(message);
+    const item = { id: randomUUID(), kind: 'user', text: message };
+    if (entry.stream && !entry.stream.ended) {
+      rememberItem(entry.stream, item);
+      emit(sessionId, 'item', { item });
+    }
+    entry.lastActiveAt = now();
+    return { ok: true, session: sessionId };
+  }
+
   function trackRun({ entry, started, stream, finishHandler }) {
     entry.stream = stream;
     ensureStreamStarted(stream, entry.sessionId);
@@ -708,7 +731,7 @@ export function createAcpWorkflow({
         entry.cancel = null;
         finishRunStream(stream, {
           outcome: res.cancelled ? 'stopped' : 'completed',
-          reason: null,
+          reason: !res.cancelled && EARLY_STOP_REASONS.has(res.stopReason) ? res.stopReason : null,
         });
         Promise.resolve(
           finishHandler?.({
@@ -733,6 +756,7 @@ export function createAcpWorkflow({
         finishRunStream(stream, {
           outcome: isCancel ? 'stopped' : 'failed',
           reason: isCancel ? null : entry.stopReason,
+          error: isCancel ? null : (err?.agentMessage ?? null),
         });
         Promise.resolve(
           finishHandler?.({
@@ -816,6 +840,7 @@ export function createAcpWorkflow({
       allowedWritePaths: allowedWritePaths ?? [],
       limits: limits ?? null,
       cancel: started.cancel,
+      steer: started.canSteer ? started.steer : null,
     };
 
     trackRun({ entry, started, stream, finishHandler: perCallOnFinish ?? onFinish });
@@ -927,6 +952,7 @@ export function createAcpWorkflow({
       allowedWritePaths: effectiveWritePaths,
       limits: effectiveLimits,
       cancel: started.cancel,
+      steer: started.canSteer ? started.steer : null,
     };
 
     trackRun({ entry, started, stream, finishHandler: perCallOnFinish ?? onFinish });
@@ -1116,6 +1142,7 @@ export function createAcpWorkflow({
     launch,
     resume,
     stop,
+    steer,
     isHeld,
     hasSession,
     findSession,

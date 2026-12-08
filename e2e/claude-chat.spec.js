@@ -150,14 +150,21 @@ test('scenario 12: a tool call is one collapsible chip, running then done, or fa
   await expect(page.getByTestId('chat-tool-toolu_2')).toHaveAttribute('data-status', 'failed');
 });
 
-test('scenario 13: a live turn disables the composer and shows Stop, which sends one stop', async ({
+test('scenario 13: a live turn takes a message mid-turn and shows Stop, which sends one stop', async ({
   page,
   dashboard,
 }) => {
   await page.goto(`/#/chat?session=${SESSION}`);
   await chatSay(page, SESSION, 'hello', hello({ state: 'working', live: true, items: [USER] }));
   await expect(page.getByTestId('chat-state')).toContainText(/working/i);
-  await expect(composer(page)).toBeDisabled();
+  await expect(composer(page)).toBeEnabled();
+  await composer(page).fill('also check the tests');
+  await composer(page).press('Enter');
+  await expect.poll(() => callsTo(dashboard, '/api/claude/chat/send')).toHaveLength(1);
+  expect(callsTo(dashboard, '/api/claude/chat/send')[0].body).toEqual({
+    message: 'also check the tests',
+    session: SESSION,
+  });
   await page.getByTestId('chat-stop').click();
   await expect.poll(() => callsTo(dashboard, '/api/claude/chat/stop')).toHaveLength(1);
   expect(callsTo(dashboard, '/api/claude/chat/stop')[0].body).toEqual({ session: SESSION });
@@ -1641,7 +1648,7 @@ test('interactive permission prompts render pending requests, submit decisions, 
   });
   await expect(page.getByTestId('chat-permission-perm-2')).toHaveCount(0);
   await expect(page.getByTestId('chat-disabled-reason')).toHaveText(
-    'Claude is replying. Stop the turn to write again.',
+    'Claude is replying. What you send now joins this turn.',
   );
 
   // Idle turn clears any remaining pending permissions.
@@ -1792,12 +1799,14 @@ test('inline collapsible subagent tree renders nested live items, toggles collap
   const treeNode = page.getByTestId('chat-tree-node-toolu_agent_1');
   const subTree = page.getByTestId('chat-subagent-tree-toolu_agent_1');
   await expect(treeNode).toBeVisible();
+  // Subagent trees start collapsed; opening one shows its steps.
+  await expect(subTree).toHaveJSProperty('open', false);
+  await subTree.locator('> summary').click();
   await expect(subTree).toHaveJSProperty('open', true);
   await expect(subTree.getByTestId('chat-tool-toolu_read_1')).toBeVisible();
-  await expect(subTree.getByTestId('chat-subagent-tree-toolu_read_1')).toHaveJSProperty(
-    'open',
-    true,
-  );
+  const nested = subTree.getByTestId('chat-subagent-tree-toolu_read_1');
+  await expect(nested).toHaveJSProperty('open', false);
+  await nested.locator('> summary').click();
   await expect(subTree.getByTestId('chat-tool-toolu_grep_1')).toBeVisible();
   await expect(subTree.getByTestId('chat-tail-toolu_agent_1')).toHaveText('Checking callers…');
 
@@ -1814,7 +1823,7 @@ test('inline collapsible subagent tree renders nested live items, toggles collap
   await expect(subTree.getByTestId('chat-tail-toolu_agent_1')).toHaveCount(0);
   await expect(subTree.getByTestId('chat-message-sub_a1')).toContainText('src/auth.js');
 
-  // Reloading session history restores the exact collapsible tree expanded by default.
+  // Reloading session history restores the collapsible tree, collapsed by default.
   await page.reload();
   await chatSay(
     page,
@@ -1832,6 +1841,7 @@ test('inline collapsible subagent tree renders nested live items, toggles collap
     }),
   );
   const reloadedTree = page.getByTestId('chat-subagent-tree-toolu_agent_1');
-  await expect(reloadedTree).toHaveJSProperty('open', true);
+  await expect(reloadedTree).toHaveJSProperty('open', false);
+  await reloadedTree.locator('> summary').click();
   await expect(reloadedTree.getByTestId('chat-message-sub_a1')).toContainText('src/auth.js');
 });

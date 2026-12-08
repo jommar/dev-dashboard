@@ -31,6 +31,14 @@ const FAILURE_WORDS = {
   spawn_failed: '{name} could not be started.',
   api_error: '{name} returned an error.',
   exited: '{name} stopped unexpectedly.',
+  timed_out: '{name} went quiet for too long, so the turn was stopped.',
+  acp_protocol_error: '{name} ended the turn with an error.',
+};
+// Why a turn that completed ended before {name} finished its answer.
+const EARLY_STOP_WORDS = {
+  refusal: '{name} declined to continue.',
+  max_tokens: '{name} hit its output limit, so the reply is cut short.',
+  max_turn_requests: '{name} reached its step limit for this turn.',
 };
 // Why a send, stop, or permission response was refused, by the server's reason (`errors[0]`) or code.
 const REFUSAL_WORDS = {
@@ -49,8 +57,11 @@ const REFUSAL_WORDS = {
 };
 // A table entry with the harness's words in it, or undefined when the table has no such key.
 const wording = (table, key, harness) => table[key] && say(table[key], harness);
-const refusal = ({ errors, code }, fallback, harness) =>
-  wording(REFUSAL_WORDS, errors?.[0] ?? code, harness) ?? fallback;
+// The agent's own words (`detail`), when the server has them, follow the reason.
+const refusal = ({ errors, code, detail }, fallback, harness) =>
+  [wording(REFUSAL_WORDS, errors?.[0] ?? code, harness) ?? fallback, detail]
+    .filter(Boolean)
+    .join(' ');
 const UNAVAILABLE_WORDS = 'Chat is not available with {label}.';
 const OUTSIDE_WORDS =
   'This session is running outside the chat, so it is read-only here. Refresh to read its latest messages.';
@@ -86,7 +97,9 @@ function turnNote(turn, harness) {
       ? [say('Stopped before {name} finished.', harness)]
       : turn.outcome === 'failed'
         ? [turn.error || wording(FAILURE_WORDS, turn.reason, harness) || 'The turn failed.']
-        : [];
+        : turn.outcome === 'completed' && wording(EARLY_STOP_WORDS, turn.reason, harness)
+          ? [wording(EARLY_STOP_WORDS, turn.reason, harness)]
+          : [];
   const denied = turn.denials?.length ? [`Not allowed to use ${turn.denials.join(', ')}.`] : [];
   return [...ended, ...denied].join(' ');
 }
@@ -107,7 +120,7 @@ function blockedReason(
   if (loading) return 'Loading the conversation…';
   if (outside) return OUTSIDE_WORDS;
   if (awaitingPermission) return 'Waiting for your permission decision…';
-  return working ? say('{name} is replying. Stop the turn to write again.', harness) : '';
+  return working ? say('{name} is replying. What you send now joins this turn.', harness) : '';
 }
 
 function permissionOptionClass(kind) {
@@ -200,7 +213,9 @@ function ChatConversation({ active, session, chats, focusOnMount }) {
   const listedChat = session ? chats?.find((chat) => chat.id === session) : null;
   const activeAcp = view?.acp ?? listedChat?.acp;
   const unavailable = !can(harness, 'chat');
-  const blocked = sending || loading || working || unavailable;
+  // A live turn takes a message mid-turn (the server steers it in), so only a session working outside
+  // the chat keeps the composer read-only.
+  const blocked = sending || loading || outside || unavailable;
   const pendingPermissions = (view?.permissions ?? []).filter(
     (perm) => !dismissedPermissions.has(perm.requestId),
   );

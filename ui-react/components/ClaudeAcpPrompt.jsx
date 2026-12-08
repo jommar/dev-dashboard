@@ -24,7 +24,10 @@ const makeMessageId = () => `acp-msg-${nextMessageSeq++}`;
 
 function formatAcpError(payload) {
   const code = payload?.errors?.[0];
-  return ACP_ERROR_TEXT[code] ?? payload?.error ?? payload?.message ?? 'ACP request failed.';
+  const words = ACP_ERROR_TEXT[code] ?? payload?.error ?? payload?.message ?? 'ACP request failed.';
+  return typeof payload?.detail === 'string' && payload.detail
+    ? `${words} ${payload.detail}`
+    : words;
 }
 
 export function ClaudeAcpPrompt({

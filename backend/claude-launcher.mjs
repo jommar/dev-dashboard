@@ -157,11 +157,13 @@ export const refused = (reason) =>
     status: 409,
     errors: [reason],
   });
-export const failed = (reason) =>
+// `detail` is the agent's own words for the failure, shown in the app and never logged.
+export const failed = (reason, detail = null) =>
   Object.assign(new Error('Claude action failed.'), {
     code: 'CLAUDE_FAILED',
     status: 502,
     errors: [reason],
+    ...(typeof detail === 'string' && detail && { detail }),
   });
 
 export function createClaudeLauncher({
