@@ -679,6 +679,7 @@ function ChatConversation({
         copyState={copyState}
         onCopyResume={copyResume}
         selectedNode={selectedNode}
+        onSelectItem={setSelectedItemId}
         onClearSelection={() => setSelectedItemId(null)}
         turns={turns}
         sessionWorking={working}

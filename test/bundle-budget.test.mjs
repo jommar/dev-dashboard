@@ -40,8 +40,8 @@ const MAX_INITIAL_GZIP = 211 * KIB;
 // to 937 KiB for the lazy ACP prompt section inside ClaudeDialog,
 // to 944 KiB for app-wide ACP agent selection across Dialog, Chat, BotBar, Sessions, E2E/Review/Groom,
 // to 955 KiB for interactive permission prompts, slash-command autocomplete, and inline subagent trees on #/chat,
-// and to 976 KiB for the lazy three-pane ACP chat workbench and subagent live-status UI.
-const MAX_TOTAL_RAW = 976 * KIB;
+// and to 980 KiB for the lazy three-pane ACP chat workbench, subagent live-status UI, and inspector subagents list.
+const MAX_TOTAL_RAW = 980 * KIB;
 // Raised from 180 KiB for per-PR viewer review background tints in prs.css, to 182 KiB for
 // assignee dividers in releases.css, to 183 KiB for clickable usage-link styles in sessions-drawer.css,
 // to 185 KiB for .claude-acp-* styles in claude-launcher.css, to 187 KiB for ACP styles across

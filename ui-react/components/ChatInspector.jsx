@@ -130,16 +130,92 @@ function SubagentDetail({ node, subagentThoughtTails, sessionWorking }) {
   );
 }
 
-function SessionOverview({ view, activeAcp, cost, usage, copyState, onCopyResume, turns }) {
+function collectSubagents(turns) {
+  const out = [];
+  const walk = (nodes) => {
+    for (const node of nodes || []) {
+      const { item, children } = node;
+      if (item.kind === 'subagent' || (item.kind === 'tool' && children?.length > 0)) {
+        out.push(node);
+      }
+      if (children?.length > 0) walk(children);
+    }
+  };
+  for (const turn of turns || []) walk(turn.items);
+  return out;
+}
+
+function activeChildLabel(node, subagentThoughtTails, sessionWorking) {
+  const children = node.children || [];
+  for (let i = children.length - 1; i >= 0; i -= 1) {
+    const child = children[i];
+    if (effectiveNodeStatus(child, subagentThoughtTails, sessionWorking) === 'running') {
+      return child.item.title || child.item.name || child.item.task || '';
+    }
+  }
+  return '';
+}
+
+function SubagentRow({ node, status, timing, activeTask, onSelectItem }) {
+  const { item, children } = node;
+  const label = item.title || item.name || item.task || 'Subagent';
+  const count = children?.length ?? 0;
+
+  return (
+    <li>
+      <button
+        type="button"
+        className="chat-inspector-subagent"
+        data-status={status}
+        data-testid={`chat-inspector-subagent-${item.id}`}
+        onClick={() => onSelectItem?.(item.id)}
+      >
+        <span className="chat-inspector-subagent-head">
+          <span className="chat-inspector-subagent-name">{label}</span>
+          <span className="chat-subagent-status" data-status={status}>
+            {status === 'running' && <span className="chat-subagent-dot" aria-hidden="true" />}
+            {status === 'running' ? 'Working' : status}
+          </span>
+        </span>
+        {activeTask && <span className="chat-inspector-subagent-task">{activeTask}</span>}
+        <span className="chat-inspector-subagent-meta">
+          <span>
+            {count} {count === 1 ? 'step' : 'steps'}
+          </span>
+          <LiveElapsed startedAt={timing.startedAt} endedAt={timing.endedAt} live={timing.active} />
+        </span>
+      </button>
+    </li>
+  );
+}
+
+function SessionOverview({
+  view,
+  activeAcp,
+  cost,
+  usage,
+  copyState,
+  onCopyResume,
+  turns,
+  subagentThoughtTails,
+  sessionWorking,
+  onSelectItem,
+}) {
   const totals = turns.reduce(
     (acc, t) => ({
       tools: acc.tools + (t.toolCount ?? 0),
-      subagents: acc.subagents + (t.subagentCount ?? 0),
       failed: acc.failed + (t.failedToolCount ?? 0),
     }),
-    { tools: 0, subagents: 0, failed: 0 },
+    { tools: 0, failed: 0 },
   );
   const plan = Array.isArray(view?.plan) ? view.plan : [];
+  const subagents = collectSubagents(turns).map((node) => ({
+    node,
+    status: effectiveNodeStatus(node, subagentThoughtTails, sessionWorking),
+    timing: branchTiming(node, subagentThoughtTails, sessionWorking),
+  }));
+  const runningSubagents = subagents.filter((s) => s.status === 'running');
+  const finishedSubagents = subagents.filter((s) => s.status !== 'running');
 
   if (!view) {
     return (
@@ -153,6 +229,24 @@ function SessionOverview({ view, activeAcp, cost, usage, copyState, onCopyResume
 
   return (
     <div className="chat-inspector-body">
+      {runningSubagents.length > 0 && (
+        <section className="chat-inspector-section" data-testid="chat-inspector-running-subagents">
+          <h4 className="chat-inspector-label">Running subagents ({runningSubagents.length})</h4>
+          <ul className="chat-inspector-subagent-list">
+            {runningSubagents.map(({ node, status, timing }) => (
+              <SubagentRow
+                key={node.item.id}
+                node={node}
+                status={status}
+                timing={timing}
+                activeTask={activeChildLabel(node, subagentThoughtTails, sessionWorking)}
+                onSelectItem={onSelectItem}
+              />
+            ))}
+          </ul>
+        </section>
+      )}
+
       <section className="chat-inspector-section">
         <h4 className="chat-inspector-label">Session</h4>
         <dl className="chat-inspector-meta">
@@ -177,10 +271,13 @@ function SessionOverview({ view, activeAcp, cost, usage, copyState, onCopyResume
             {totals.tools}
             {totals.failed > 0 ? ` (${totals.failed} failed)` : ''}
           </dd>
-          {totals.subagents > 0 && (
+          {subagents.length > 0 && (
             <>
               <dt>Subagents</dt>
-              <dd>{totals.subagents}</dd>
+              <dd>
+                {subagents.length}
+                {runningSubagents.length > 0 ? ` (${runningSubagents.length} working)` : ''}
+              </dd>
             </>
           )}
           {cost && (
@@ -197,6 +294,23 @@ function SessionOverview({ view, activeAcp, cost, usage, copyState, onCopyResume
           )}
         </dl>
       </section>
+
+      {finishedSubagents.length > 0 && (
+        <section className="chat-inspector-section" data-testid="chat-inspector-subagents">
+          <h4 className="chat-inspector-label">Subagents ({finishedSubagents.length})</h4>
+          <ul className="chat-inspector-subagent-list">
+            {finishedSubagents.map(({ node, status, timing }) => (
+              <SubagentRow
+                key={node.item.id}
+                node={node}
+                status={status}
+                timing={timing}
+                onSelectItem={onSelectItem}
+              />
+            ))}
+          </ul>
+        </section>
+      )}
 
       {plan.length > 0 && (
         <section className="chat-inspector-section" data-testid="chat-inspector-plan">
@@ -227,6 +341,7 @@ export function ChatInspector({
   copyState,
   onCopyResume,
   selectedNode,
+  onSelectItem,
   onClearSelection,
   turns,
   sessionWorking = true,
@@ -286,6 +401,9 @@ export function ChatInspector({
           copyState={copyState}
           onCopyResume={onCopyResume}
           turns={turns}
+          subagentThoughtTails={subagentThoughtTails}
+          sessionWorking={sessionWorking}
+          onSelectItem={onSelectItem}
         />
       )}
     </aside>
