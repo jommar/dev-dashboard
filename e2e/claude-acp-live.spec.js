@@ -358,17 +358,19 @@ test('live built UI + real ACP backend: interactive permissions, slash commands,
 
     // 2. Subagent tree renders nested child tool & subagent text inline, and turn completes with perm=allow-1.
     await expect(page.getByTestId('chat-state')).toHaveText('Idle');
-    const assistantMsg = page.getByTestId('chat-log').locator('> [data-kind="assistant"]').last();
+    const assistantMsg = page.getByTestId('chat-log').locator('[data-kind="assistant"]').last();
     await expect(assistantMsg).toContainText('[ux-acp] Inspect and edit config (perm=allow-1)');
 
     const subTree = page.getByTestId('chat-subagent-tree-tool-parent-1');
     await expect(subTree).toBeVisible();
+    await expect(subTree).toHaveJSProperty('open', false);
+    await subTree.locator('> summary').click();
     await expect(subTree).toHaveJSProperty('open', true);
     await expect(subTree.getByTestId('chat-tool-tool-child-1')).toBeVisible();
     await expect(subTree).toContainText('Subagent working...');
-    await expect(page.getByTestId('chat-subagent-tree-child-ses-99')).toContainText(
-      'Child session text',
-    );
+    const childTree = page.getByTestId('chat-subagent-tree-child-ses-99');
+    await childTree.locator('> summary').click();
+    await expect(childTree).toContainText('Child session text');
 
     // Toggle collapse/expand state.
     await subTree.locator('> summary').click();
@@ -380,10 +382,9 @@ test('live built UI + real ACP backend: interactive permissions, slash commands,
     reloading = true;
     await page.reload();
     reloading = false;
-    await expect(page.getByTestId('chat-subagent-tree-tool-parent-1')).toHaveJSProperty(
-      'open',
-      true,
-    );
+    const reloadedSubTree = page.getByTestId('chat-subagent-tree-tool-parent-1');
+    await expect(reloadedSubTree).toHaveJSProperty('open', false);
+    await reloadedSubTree.locator('> summary').click();
     await expect(page.getByTestId('chat-tool-tool-child-1')).toBeVisible();
 
     // 4. Slash-command autocomplete works on the resumed session and submits cleanly.
