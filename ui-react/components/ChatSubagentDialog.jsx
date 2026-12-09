@@ -1,6 +1,7 @@
 import { Button } from './Primitives.jsx';
 import {
   branchTiming,
+  CloseIcon,
   effectiveNodeStatus,
   isBranchActive,
   LiveElapsed,
@@ -86,8 +87,13 @@ export function ChatSubagentDialog({
             live={timing.active}
           />
         </div>
-        <Button className="subtle" data-testid="chat-subagent-dialog-close" onClick={onClose}>
-          Close
+        <Button
+          className="subtle chat-icon-btn"
+          data-testid="chat-subagent-dialog-close"
+          onClick={onClose}
+        >
+          <CloseIcon />
+          <span className="sr-only">Close</span>
         </Button>
       </header>
 

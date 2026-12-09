@@ -2006,6 +2006,50 @@
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
 }
+.chat-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0 6px;
+}
+.chat-icon-btn[data-copy-state='ok'] {
+  color: var(--green);
+}
+.chat-icon-btn[data-copy-state='err'] {
+  color: var(--red);
+}
+.chat-tool-inspect.chat-icon-btn {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0 4px;
+  color: var(--muted);
+}
+.chat-tool-inspect.chat-icon-btn:hover {
+  color: var(--support);
+}
+.chat-inspector-toggle[aria-expanded='true'] {
+  color: var(--support);
+}
+.chat-composer-actions .btn.primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  min-height: 30px;
+  padding: 0;
+}
+.chat-composer-actions .btn.chat-stop-btn {
+  min-width: 32px;
+  min-height: 30px;
+  padding: 0;
+  color: var(--red);
+}
+.chat-composer-actions .btn.chat-stop-btn:hover {
+  border-color: color-mix(in srgb, var(--red) 55%, var(--border));
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+}
 .chat-active-subagents-pill {
   display: inline-flex;
   align-items: center;

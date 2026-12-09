@@ -7,7 +7,9 @@ import { ChatSubagentDialog } from '../components/ChatSubagentDialog.jsx';
 import {
   ChatLog,
   ChatPlanBar,
+  CopyIcon,
   effectiveNodeStatus,
+  InspectIcon,
   isSubagentNode,
   LiveElapsed,
 } from '../components/ChatTranscript.jsx';
@@ -607,21 +609,26 @@ function ChatConversation({
           <div className="chat-head-actions">
             {view?.goTo?.command && (
               <Button
-                className="subtle chat-copy-resume"
+                className="subtle chat-copy-resume chat-icon-btn"
                 data-testid="chat-copy-resume"
+                data-copy-state={copyState === 'Copied' ? 'ok' : copyState ? 'err' : undefined}
+                aria-label={copyState || 'Copy resume'}
                 title={view.goTo.command}
                 onClick={copyResume}
               >
-                {copyState || 'Copy resume'}
+                <CopyIcon state={copyState} />
+                <span className="sr-only">{copyState || 'Copy resume'}</span>
               </Button>
             )}
             <Button
-              className="subtle chat-inspector-toggle"
+              className="subtle chat-inspector-toggle chat-icon-btn"
               data-testid="chat-inspector-toggle"
               aria-expanded={inspectorOpen}
+              aria-label={inspectorOpen ? 'Hide inspector' : 'Inspector'}
               onClick={onToggleInspector}
             >
-              {inspectorOpen ? 'Hide inspector' : 'Inspector'}
+              <InspectIcon />
+              <span className="sr-only">{inspectorOpen ? 'Hide inspector' : 'Inspector'}</span>
               {!inspectorOpen && runningSubagentCount > 0 && (
                 <span className="chat-inspector-toggle-badge">{runningSubagentCount}</span>
               )}

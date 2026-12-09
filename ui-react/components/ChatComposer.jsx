@@ -258,11 +258,29 @@ export function ChatComposer({
             </span>
             <div className="chat-composer-actions">
               <Button type="submit" className="primary" data-testid="chat-send" disabled={!canSend}>
-                Send
+                <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+                  <path
+                    d="M8 12.5V3.5m0 0L4 7.5m4-4l4 4"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+                <span className="sr-only">Send</span>
               </Button>
               {live && (
-                <Button data-testid="chat-stop" disabled={stopping} onClick={onStop}>
-                  Stop
+                <Button
+                  className="chat-icon-btn chat-stop-btn"
+                  data-testid="chat-stop"
+                  disabled={stopping}
+                  onClick={onStop}
+                >
+                  <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                    <rect x="3.5" y="3.5" width="9" height="9" rx="1.5" fill="currentColor" />
+                  </svg>
+                  <span className="sr-only">Stop</span>
                 </Button>
               )}
               {retryable && (
