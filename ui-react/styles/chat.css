@@ -1775,6 +1775,183 @@
 .chat-inspector-backdrop {
   display: none;
 }
+.chat-active-subagents-bar {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+}
+.chat-active-subagents-menu {
+  position: absolute;
+  bottom: calc(100% + var(--s1));
+  left: 0;
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 240px;
+  max-width: min(360px, 85vw);
+  max-height: 220px;
+  padding: var(--s1);
+  overflow-y: auto;
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  box-shadow:
+    inset 0 0 0 1px var(--border-strong),
+    var(--shadow);
+}
+.chat-active-subagents-option {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  width: 100%;
+  padding: var(--s1) var(--s2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--fs-xs);
+  text-align: left;
+  cursor: pointer;
+}
+.chat-active-subagents-option:hover {
+  background: var(--panel2);
+}
+.chat-active-subagents-option .chat-subagent-dot {
+  flex: none;
+  color: var(--support);
+}
+.chat-active-subagents-option-name {
+  min-width: 0;
+  margin-right: auto;
+  overflow: hidden;
+  color: var(--strong);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-active-subagents-option-meta {
+  flex: none;
+  color: var(--muted);
+  font-family: var(--font-mono);
+}
+.chat-subagent-dialog {
+  width: min(760px, 92vw);
+  max-height: min(82vh, 720px);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow:
+    inset 0 0 0 1px var(--border-strong),
+    var(--shadow);
+  overflow: hidden;
+}
+.chat-subagent-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.chat-subagent-dialog::backdrop {
+  background: color-mix(in srgb, var(--bg) 68%, transparent);
+}
+.chat-subagent-dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  padding: var(--s3) var(--s4);
+  border-bottom: 1px solid var(--border);
+  background: var(--panel2);
+}
+.chat-subagent-dialog-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  min-width: 0;
+}
+.chat-subagent-dialog-title {
+  margin: 0;
+  color: var(--strong);
+  font-size: var(--fs-md);
+  font-weight: 600;
+}
+.chat-subagent-dialog-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s1);
+  padding: var(--s2) var(--s4);
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  background: var(--panel);
+}
+.chat-subagent-dialog-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s1);
+  max-width: 240px;
+  padding: 4px var(--s2);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.chat-subagent-dialog-tab:hover {
+  background: var(--panel2);
+  color: var(--text);
+}
+.chat-subagent-dialog-tab[data-active='true'] {
+  background: var(--panel2);
+  color: var(--strong);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+.chat-subagent-dialog-tab .chat-subagent-dot {
+  flex: none;
+  color: var(--support);
+}
+.chat-subagent-dialog-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-subagent-dialog-body {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: var(--s2);
+  min-height: 0;
+  padding: var(--s3) var(--s4);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+.chat-active-subagents-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s2);
+  min-height: 28px;
+  padding: 0 var(--s3);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--panel2);
+  color: var(--strong);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--support) 38%, var(--border));
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease-out),
+    box-shadow 120ms var(--ease-out);
+}
+.chat-active-subagents-pill:hover {
+  background: color-mix(in srgb, var(--support) 12%, var(--panel2));
+  box-shadow: inset 0 0 0 1px var(--support);
+}
+.chat-active-subagents-pill .chat-subagent-dot {
+  color: var(--support);
+}
 .chat-inspector-pre {
   max-height: 260px;
   margin: 0;

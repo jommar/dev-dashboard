@@ -533,7 +533,7 @@ function SubagentBranch({
   );
 }
 
-function TranscriptNode({
+export function TranscriptNode({
   node,
   selectedId,
   onInspect,

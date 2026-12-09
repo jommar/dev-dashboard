@@ -3,6 +3,7 @@ import { BoardPanel } from '../components/BoardShell.jsx';
 import { ChatComposer } from '../components/ChatComposer.jsx';
 import { ChatInspector } from '../components/ChatInspector.jsx';
 import { ChatSessionsRail } from '../components/ChatSessionsRail.jsx';
+import { ChatSubagentDialog } from '../components/ChatSubagentDialog.jsx';
 import {
   ChatLog,
   ChatPlanBar,
@@ -210,16 +211,16 @@ function findNodePath(nodes, id, trail = []) {
   return null;
 }
 
-function countRunningSubagents(turns, subagentThoughtTails, sessionWorking) {
-  if (!sessionWorking) return 0;
-  let count = 0;
+function collectRunningSubagents(turns, subagentThoughtTails, sessionWorking) {
+  if (!sessionWorking) return [];
+  const out = [];
   const walk = (nodes) => {
     for (const node of nodes || []) {
       if (
         isSubagentNode(node, subagentThoughtTails) &&
         effectiveNodeStatus(node, subagentThoughtTails, sessionWorking) === 'running'
       ) {
-        count += 1;
+        out.push(node);
       }
       if (node.children?.length > 0) walk(node.children);
     }
@@ -228,7 +229,7 @@ function countRunningSubagents(turns, subagentThoughtTails, sessionWorking) {
     walk(turn.steps);
     walk(turn.assistantNodes);
   }
-  return count;
+  return out;
 }
 
 function ChatConversation({
@@ -271,6 +272,8 @@ function ChatConversation({
   const [dismissedPermissions, setDismissedPermissions] = useState(() => new Set());
   const [permissionErrors, setPermissionErrors] = useState({});
   const [selectedItemId, setSelectedItemId] = useState(null);
+  const [subagentPickerOpen, setSubagentPickerOpen] = useState(false);
+  const [dialogSubagentId, setDialogSubagentId] = useState(null);
   const fieldId = useId();
   const reasonId = useId();
   const menuId = useId();
@@ -346,10 +349,11 @@ function ChatConversation({
   const selectedPath = useMemo(() => findNodePath(tree, selectedItemId), [tree, selectedItemId]);
   const selectedNode = selectedPath?.node ?? null;
   const selectedAncestors = selectedPath?.ancestors ?? [];
-  const runningSubagentCount = useMemo(
-    () => countRunningSubagents(turns, view?.subagentThoughtTails, working),
+  const runningSubagents = useMemo(
+    () => collectRunningSubagents(turns, view?.subagentThoughtTails, working),
     [turns, view?.subagentThoughtTails, working],
   );
+  const runningSubagentCount = runningSubagents.length;
   const assistantLabel = activeAcp?.label || activeAcp?.agent || '';
 
   const commands = useMemo(() => view?.commands ?? [], [view?.commands]);
@@ -755,6 +759,63 @@ function ChatConversation({
           </p>
         )}
 
+        {runningSubagentCount > 0 && (
+          <div className="chat-active-subagents-bar">
+            {subagentPickerOpen && runningSubagentCount > 1 && (
+              <div
+                className="chat-active-subagents-menu"
+                role="menu"
+                aria-label="Running subagents"
+                data-testid="chat-active-subagents-menu"
+              >
+                {runningSubagents.map((node) => {
+                  const label =
+                    node.item.title || node.item.name || node.item.toolName || 'Subagent';
+                  const count = node.children?.length ?? 0;
+                  return (
+                    <button
+                      key={node.item.id}
+                      type="button"
+                      role="menuitem"
+                      className="chat-active-subagents-option"
+                      data-testid={`chat-active-subagent-option-${node.item.id}`}
+                      onClick={() => {
+                        setSubagentPickerOpen(false);
+                        setDialogSubagentId(node.item.id);
+                      }}
+                    >
+                      <span className="chat-subagent-dot" aria-hidden="true" />
+                      <span className="chat-active-subagents-option-name">{label}</span>
+                      <span className="chat-active-subagents-option-meta">
+                        {count} {count === 1 ? 'step' : 'steps'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            <button
+              type="button"
+              className="chat-active-subagents-pill"
+              data-testid="chat-active-subagents-pill"
+              aria-expanded={runningSubagentCount > 1 ? subagentPickerOpen : undefined}
+              onClick={() => {
+                if (runningSubagentCount === 1) {
+                  setSubagentPickerOpen(false);
+                  setDialogSubagentId(runningSubagents[0].item.id);
+                } else {
+                  setSubagentPickerOpen((open) => !open);
+                }
+              }}
+            >
+              <span className="chat-subagent-dot" aria-hidden="true" />
+              <span>
+                {runningSubagentCount} {runningSubagentCount === 1 ? 'subagent' : 'subagents'}
+              </span>
+            </button>
+          </div>
+        )}
+
         <ChatComposer
           pendingPermissions={pendingPermissions}
           submittingPermissions={submittingPermissions}
@@ -812,6 +873,25 @@ function ChatConversation({
         sessionWorking={working}
         onClose={onCloseInspector}
       />
+
+      {dialogSubagentId && (
+        <ChatSubagentDialog
+          subagents={
+            runningSubagents.some((n) => n.item.id === dialogSubagentId)
+              ? runningSubagents
+              : findNodePath(tree, dialogSubagentId)
+                ? [findNodePath(tree, dialogSubagentId).node, ...runningSubagents]
+                : runningSubagents
+          }
+          selectedId={dialogSubagentId}
+          onSelectId={setDialogSubagentId}
+          onClose={() => setDialogSubagentId(null)}
+          onInspect={handleInspect}
+          subagentThoughtTails={view?.subagentThoughtTails}
+          sessionWorking={working}
+          assistantLabel={assistantLabel}
+        />
+      )}
     </>
   );
 }

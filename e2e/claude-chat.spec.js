@@ -2429,6 +2429,16 @@ test('subagent completed steps stay collapsed after finishing and inspector list
     runningSection.getByTestId('chat-inspector-subagent-toolu_agent_done'),
   ).toContainText('Working');
   await expect(inspector.getByTestId('chat-inspector-subagents')).toHaveCount(0);
+  await expect(page.getByTestId('chat-active-subagents-pill')).toHaveText('1 subagent');
+
+  // Clicking the running subagent pill opens the live subagent modal dialog.
+  await page.getByTestId('chat-active-subagents-pill').click();
+  const subDialog = page.getByTestId('chat-subagent-dialog');
+  await expect(subDialog).toBeVisible();
+  await expect(subDialog).toContainText('Run backend checks');
+  await expect(subDialog).toContainText('2 completed steps');
+  await subDialog.getByTestId('chat-subagent-dialog-close').click();
+  await expect(subDialog).toHaveCount(0);
 
   const subTree = page.getByTestId('chat-subagent-tree-toolu_agent_done');
   await subTree.locator('> summary').click();
@@ -2456,6 +2466,7 @@ test('subagent completed steps stay collapsed after finishing and inspector list
   await expect(turnSteps).toHaveJSProperty('open', false);
 
   await expect(inspector.getByTestId('chat-inspector-running-subagents')).toHaveCount(0);
+  await expect(page.getByTestId('chat-active-subagents-pill')).toHaveCount(0);
   const finishedSection = inspector.getByTestId('chat-inspector-subagents');
   await expect(finishedSection).toBeVisible();
   await expect(
