@@ -554,3 +554,55 @@ test('groupChatTurns partitions tree roots into ordered turns with counts and wi
   assert.equal(turns[2].subagentCount, 0);
   assert.equal(turns[2].failedToolCount, 0);
 });
+
+test('groupChatTurns preserves interleaved chat/activity segments and relocates finished subagents to completion order', () => {
+  const runningItems = [
+    { id: 'u1', kind: 'user', text: 'Run checks' },
+    { id: 'a1', kind: 'assistant', text: 'Starting coder.', startedAt: '2026-01-01T00:00:01Z' },
+    {
+      id: 'agent1',
+      kind: 'tool',
+      name: 'Agent',
+      title: 'Backend coder',
+      input: '{}',
+      result: null,
+      startedAt: '2026-01-01T00:00:02Z',
+    },
+    {
+      id: 'child1',
+      kind: 'tool',
+      name: 'Bash',
+      input: '{}',
+      result: null,
+      parentId: 'agent1',
+      startedAt: '2026-01-01T00:00:03Z',
+    },
+    { id: 'a2', kind: 'assistant', text: 'Checking status...', startedAt: '2026-01-01T00:00:10Z' },
+    { id: 'a3', kind: 'assistant', text: 'Still waiting...', startedAt: '2026-01-01T00:00:20Z' },
+  ];
+
+  // While running, subagent stays at its launch position between a1 and a2.
+  const runningTurns = chatStream.groupChatTurns(buildChatTree(runningItems));
+  assert.deepEqual(
+    runningTurns[0].segments.map((s) =>
+      s.kind === 'assistant' ? s.node.item.id : s.nodes.map((n) => n.item.id),
+    ),
+    ['a1', ['agent1'], 'a2', 'a3'],
+  );
+
+  // Once finished at 00:00:25Z (after a2 and a3), it relocates after a3.
+  const finishedItems = runningItems.map((it) =>
+    it.id === 'agent1'
+      ? { ...it, result: { text: 'Done', isError: false }, endedAt: '2026-01-01T00:00:25Z' }
+      : it.id === 'child1'
+        ? { ...it, result: { text: 'ok', isError: false }, endedAt: '2026-01-01T00:00:24Z' }
+        : it,
+  );
+  const finishedTurns = chatStream.groupChatTurns(buildChatTree(finishedItems));
+  assert.deepEqual(
+    finishedTurns[0].segments.map((s) =>
+      s.kind === 'assistant' ? s.node.item.id : s.nodes.map((n) => n.item.id),
+    ),
+    ['a1', 'a2', 'a3', ['agent1']],
+  );
+});

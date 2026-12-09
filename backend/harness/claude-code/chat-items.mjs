@@ -77,6 +77,7 @@ function itemsOfAssistant({ message, uuid, timestamp }, parentId = null) {
         kind: 'assistant',
         text: block.text,
         ...(parentId && { parentId }),
+        ...(startedAt && { startedAt }),
       });
     } else if (block?.type === 'tool_use' && typeof block.id === 'string') {
       items.push(

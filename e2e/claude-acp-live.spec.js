@@ -358,7 +358,7 @@ test('live built UI + real ACP backend: interactive permissions, slash commands,
 
     // 2. Subagent tree renders nested child tool & subagent text inline, and turn completes with perm=allow-1.
     await expect(page.getByTestId('chat-state')).toHaveText('Idle');
-    const assistantMsg = page.getByTestId('chat-log').locator('[data-kind="assistant"]').last();
+    const assistantMsg = page.locator('.chat-turn > [data-kind="assistant"]').last();
     await expect(assistantMsg).toContainText('[ux-acp] Inspect and edit config (perm=allow-1)');
 
     const subTree = page.getByTestId('chat-subagent-tree-tool-parent-1');

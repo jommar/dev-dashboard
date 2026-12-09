@@ -837,35 +837,54 @@ export function ChatLog({
       >
         {turns.map((turn, idx) => {
           const isLast = idx === turns.length - 1;
-          const summary = turnSummaryParts(turn);
+          const segments =
+            Array.isArray(turn.segments) && turn.segments.length > 0
+              ? turn.segments
+              : [
+                  ...(turn.steps.length > 0
+                    ? [
+                        {
+                          kind: 'activity',
+                          id: turn.id,
+                          nodes: turn.steps,
+                          toolCount: turn.toolCount,
+                          subagentCount: turn.subagentCount,
+                          failedToolCount: turn.failedToolCount,
+                        },
+                      ]
+                    : []),
+                  ...turn.assistantNodes.map((node) => ({ kind: 'assistant', node })),
+                ];
           return (
             <section key={turn.id} className="chat-turn" data-testid={`chat-turn-${turn.id}`}>
               {turn.userNode && (
                 <ChatMessage item={turn.userNode.item} assistantLabel={assistantLabel} />
               )}
-              {turn.steps.length > 0 && (
-                <TurnSteps
-                  turn={turn}
-                  summary={summary}
-                  selectedId={selectedId}
-                  onInspect={onInspect}
-                  subagentThoughtTails={subagentThoughtTails}
-                  sessionWorking={sessionWorking}
-                  assistantLabel={assistantLabel}
-                />
+              {segments.map((seg) =>
+                seg.kind === 'activity' ? (
+                  <TurnSteps
+                    key={seg.id}
+                    turn={{ ...turn, id: seg.id, steps: seg.nodes }}
+                    summary={turnSummaryParts(seg)}
+                    selectedId={selectedId}
+                    onInspect={onInspect}
+                    subagentThoughtTails={subagentThoughtTails}
+                    sessionWorking={sessionWorking}
+                    assistantLabel={assistantLabel}
+                  />
+                ) : (
+                  <TranscriptNode
+                    key={seg.node.item.id}
+                    node={seg.node}
+                    selectedId={selectedId}
+                    onInspect={onInspect}
+                    subagentThoughtTails={subagentThoughtTails}
+                    sessionWorking={sessionWorking}
+                    assistantLabel={assistantLabel}
+                  />
+                ),
               )}
               {isLast && thoughtTail && <ChatThoughtTail text={thoughtTail} />}
-              {turn.assistantNodes.map((node) => (
-                <TranscriptNode
-                  key={node.item.id}
-                  node={node}
-                  selectedId={selectedId}
-                  onInspect={onInspect}
-                  subagentThoughtTails={subagentThoughtTails}
-                  sessionWorking={sessionWorking}
-                  assistantLabel={assistantLabel}
-                />
-              ))}
               {isLast && tail && <ChatTail text={tail} assistantLabel={assistantLabel} />}
             </section>
           );

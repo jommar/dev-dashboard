@@ -292,23 +292,130 @@ function tallyTurnNode(node, turn) {
   }
 }
 
+const SUBAGENT_ACTIVE_STATUSES = new Set(['running', 'pending', 'in_progress']);
+
+function isSubagentRoot(node) {
+  if (!node?.item) return false;
+  if (node.item.kind === 'subagent') return true;
+  return node.item.kind === 'tool' && (node.children?.length > 0 || Boolean(node.tail));
+}
+
+function nodeHasActiveDescendant(node) {
+  if (!node?.item) return false;
+  if (node.tail) return true;
+  if (
+    node.item.kind === 'tool' &&
+    (!node.item.result || SUBAGENT_ACTIVE_STATUSES.has(node.item.status))
+  ) {
+    return true;
+  }
+  if (node.item.kind === 'subagent' && SUBAGENT_ACTIVE_STATUSES.has(node.item.status)) {
+    return true;
+  }
+  return Boolean(node.children?.some(nodeHasActiveDescendant));
+}
+
+function subagentCompletionMs(node) {
+  if (!isSubagentRoot(node) || nodeHasActiveDescendant(node)) return null;
+  let maxMs = null;
+  const walk = (n) => {
+    if (!n?.item) return;
+    for (const stamp of [n.item.endedAt, n.item.startedAt]) {
+      if (!stamp) continue;
+      const ms = Date.parse(stamp);
+      if (Number.isFinite(ms) && (maxMs === null || ms > maxMs)) maxMs = ms;
+    }
+    if (n.children) for (const c of n.children) walk(c);
+  };
+  walk(node);
+  return maxMs;
+}
+
+function nodeTimestampMs(node) {
+  const stamp = node?.item?.startedAt ?? node?.item?.endedAt;
+  if (!stamp) return null;
+  const ms = Date.parse(stamp);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+// Relocates finished subagents from their launch position to right after the last sibling
+// whose timestamp is at or before the subagent's completion timestamp.
+function orderTurnNodes(nodes) {
+  if (nodes.length < 2) return nodes;
+  const ordered = nodes.slice();
+  const moved = new Set();
+  for (let i = 0; i < ordered.length; i += 1) {
+    const node = ordered[i];
+    if (moved.has(node)) continue;
+    const doneMs = subagentCompletionMs(node);
+    if (doneMs === null) continue;
+    let targetIdx = i;
+    for (let j = i + 1; j < ordered.length; j += 1) {
+      const sibling = ordered[j];
+      const siblingMs = subagentCompletionMs(sibling) ?? nodeTimestampMs(sibling);
+      if (siblingMs !== null && siblingMs < doneMs) {
+        targetIdx = j;
+      }
+    }
+    if (targetIdx > i) {
+      ordered.splice(i, 1);
+      ordered.splice(targetIdx, 0, node);
+      moved.add(node);
+      i -= 1;
+    }
+  }
+  return ordered;
+}
+
+function buildTurnSegments(turnId, rawNodes) {
+  const ordered = orderTurnNodes(rawNodes);
+  const segments = [];
+  let activity = null;
+  let activityIndex = 0;
+  for (const node of ordered) {
+    if (node.item.kind === 'assistant') {
+      activity = null;
+      segments.push({ kind: 'assistant', node });
+    } else {
+      if (!activity) {
+        activity = {
+          kind: 'activity',
+          id: activityIndex === 0 ? turnId : `${turnId}-seg-${activityIndex}`,
+          nodes: [],
+          toolCount: 0,
+          subagentCount: 0,
+          failedToolCount: 0,
+        };
+        activityIndex += 1;
+        segments.push(activity);
+      }
+      activity.nodes.push(node);
+      tallyTurnNode(node, activity);
+    }
+  }
+  return segments;
+}
+
 // Partitions root nodes from `buildChatTree` into ordered execution turns without mutating `tree`.
 // Each `user` node opens a new turn; leading non-user nodes form an initial turn with `userNode: null`.
 export function groupChatTurns(tree = []) {
   if (!Array.isArray(tree) || !tree.length) return [];
   const turns = [];
   let current = null;
+  const rawByTurn = new Map();
   const openTurn = (userNode) => {
     const turn = {
       id: userNode?.item?.id || 'turn-initial',
       userNode,
       steps: [],
       assistantNodes: [],
+      segments: [],
       toolCount: 0,
       subagentCount: 0,
       failedToolCount: 0,
     };
     turns.push(turn);
+    rawByTurn.set(turn, []);
     current = turn;
   };
   for (const node of tree) {
@@ -318,12 +425,16 @@ export function groupChatTurns(tree = []) {
       continue;
     }
     if (!current) openTurn(null);
+    rawByTurn.get(current).push(node);
     if (node.item.kind === 'assistant') {
       current.assistantNodes.push(node);
     } else {
       current.steps.push(node);
       tallyTurnNode(node, current);
     }
+  }
+  for (const turn of turns) {
+    turn.segments = buildTurnSegments(turn.id, rawByTurn.get(turn));
   }
   return turns;
 }

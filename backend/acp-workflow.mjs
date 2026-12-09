@@ -378,7 +378,12 @@ export function createAcpWorkflow({
 
   function flushStreamText(stream) {
     if (!stream.pendingText) return;
-    const item = { id: randomUUID(), kind: 'assistant', text: stream.pendingText };
+    const item = {
+      id: randomUUID(),
+      kind: 'assistant',
+      text: stream.pendingText,
+      startedAt: new Date(now()).toISOString(),
+    };
     stream.pendingText = '';
     rememberItem(stream, item);
     emit(stream.sessionId, 'item', { item });
