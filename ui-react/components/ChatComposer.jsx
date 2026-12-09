@@ -1,9 +1,11 @@
+import { useLayoutEffect } from 'react';
 import { Button } from './Primitives.jsx';
-import { formatLocation } from './ChatTranscript.jsx';
+import { formatLocation, LiveElapsed } from './ChatTranscript.jsx';
 import { say } from '../../ui/harness.js';
 
 function permissionOptionClass(kind) {
   if (kind === 'allow_once') return 'primary';
+  if (kind === 'allow_always') return 'chat-permission-always';
   if (kind === 'reject_once' || kind === 'reject_always') return 'danger';
   return '';
 }
@@ -22,6 +24,7 @@ export function ChatComposer({
   commands,
   menuOpen,
   filteredCommands,
+  activeCommandHint,
   activeIndex,
   activeOptionId,
   menuId,
@@ -31,6 +34,7 @@ export function ChatComposer({
   reasonId,
   onKeyDown,
   onSelectCommand,
+  onOpenSlashMenu,
   canSend,
   live,
   stopping,
@@ -41,11 +45,23 @@ export function ChatComposer({
   onRefresh,
   harness,
 }) {
+  useLayoutEffect(() => {
+    const el = fieldRef?.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
+  }, [text, fieldRef]);
+
   return (
     <div className="chat-composer-dock">
       {pendingPermissions.length > 0 && (
         <div className="chat-permissions" data-testid="chat-permissions">
-          {pendingPermissions.map((perm) => {
+          {pendingPermissions.length > 1 && (
+            <div className="chat-permissions-banner">
+              {pendingPermissions.length} approvals pending
+            </div>
+          )}
+          {pendingPermissions.map((perm, idx) => {
             const busy = submittingPermissions.has(perm.requestId);
             const tool = perm.toolCall;
             const title = tool?.title || tool?.name || 'Tool call';
@@ -61,10 +77,22 @@ export function ChatComposer({
                 data-testid={`chat-permission-${perm.requestId}`}
               >
                 <header className="chat-permission-head">
-                  <span className="chat-permission-badge">Permission requested</span>
+                  <span className="chat-permission-badge">
+                    {pendingPermissions.length > 1
+                      ? `Permission ${idx + 1}/${pendingPermissions.length}`
+                      : 'Permission requested'}
+                  </span>
+                  {tool?.parentId && <span className="chat-permission-subagent">Subagent</span>}
                   <strong className="chat-permission-title">{title}</strong>
                   {showSubName && <span className="chat-permission-tool">{tool.name}</span>}
                   {tool?.kind && <span className="chat-permission-kind">{tool.kind}</span>}
+                  {perm.createdAt && (
+                    <LiveElapsed
+                      className="chat-permission-elapsed"
+                      startedAt={perm.createdAt}
+                      live
+                    />
+                  )}
                 </header>
                 {locations.length > 0 && (
                   <div className="chat-permission-locations">
@@ -97,6 +125,11 @@ export function ChatComposer({
                       key={opt.optionId}
                       className={permissionOptionClass(opt.kind)}
                       disabled={busy}
+                      title={
+                        opt.kind === 'allow_always'
+                          ? 'Grants this permission for the rest of the session'
+                          : undefined
+                      }
                       data-testid={`chat-permission-${perm.requestId}-option-${opt.optionId}`}
                       onClick={() => onSubmitPermission(perm.requestId, { optionId: opt.optionId })}
                     >
@@ -106,6 +139,7 @@ export function ChatComposer({
                   <Button
                     className="subtle"
                     disabled={busy}
+                    title="Dismiss this request without granting or permanently rejecting"
                     data-testid={`chat-permission-${perm.requestId}-cancel`}
                     onClick={() => onSubmitPermission(perm.requestId, { outcome: 'cancelled' })}
                   >
@@ -137,7 +171,7 @@ export function ChatComposer({
             {problem}
           </p>
         )}
-        <div className="chat-field">
+        <div className="chat-field" data-live={live ? 'true' : undefined}>
           {menuOpen && (
             <div
               ref={menuRef}
@@ -170,10 +204,21 @@ export function ChatComposer({
               })}
             </div>
           )}
+          {activeCommandHint && !menuOpen && (
+            <div className="chat-slash-active-hint" data-testid="chat-slash-active-hint">
+              <span className="chat-slash-name">/{activeCommandHint.name}</span>
+              {activeCommandHint.inputHint && (
+                <span className="chat-slash-hint">{activeCommandHint.inputHint}</span>
+              )}
+              {activeCommandHint.description && (
+                <span className="chat-slash-desc">{activeCommandHint.description}</span>
+              )}
+            </div>
+          )}
           <textarea
             id={fieldId}
             ref={fieldRef}
-            rows={3}
+            rows={2}
             value={text}
             readOnly={blocked}
             aria-disabled={blocked || undefined}
@@ -192,14 +237,23 @@ export function ChatComposer({
           />
           <div className="chat-composer-bar">
             <span className="chat-composer-status">
+              {commands.length > 0 && !blocked && onOpenSlashMenu && (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  className="btn subtle chat-slash-trigger"
+                  aria-label="Insert slash command"
+                  onClick={onOpenSlashMenu}
+                >
+                  /
+                </button>
+              )}
               {live ? (
                 <span className="chat-steering-badge" data-testid="chat-steering-indicator">
                   Mid-turn steering active
                 </span>
               ) : (
-                <span className="chat-composer-hint">
-                  Enter to send{commands.length > 0 ? ' · / for commands' : ''}
-                </span>
+                <span className="chat-composer-hint">Enter to send · Shift+Enter newline</span>
               )}
             </span>
             <div className="chat-composer-actions">

@@ -40,14 +40,17 @@ const MAX_INITIAL_GZIP = 211 * KIB;
 // to 937 KiB for the lazy ACP prompt section inside ClaudeDialog,
 // to 944 KiB for app-wide ACP agent selection across Dialog, Chat, BotBar, Sessions, E2E/Review/Groom,
 // to 955 KiB for interactive permission prompts, slash-command autocomplete, and inline subagent trees on #/chat,
-// and to 980 KiB for the lazy three-pane ACP chat workbench, subagent live-status UI, and inspector subagents list.
-const MAX_TOTAL_RAW = 980 * KIB;
+// to 980 KiB for the lazy three-pane ACP chat workbench, subagent live-status UI, and inspector subagents list,
+// and to 996 KiB for the lazy Chat UX redesign (unified subagent cards, inspector drill-down/breadcrumbs,
+// rail category tabs, ACP agent availability check, and permission/slash-command polish).
+const MAX_TOTAL_RAW = 996 * KIB;
 // Raised from 180 KiB for per-PR viewer review background tints in prs.css, to 182 KiB for
 // assignee dividers in releases.css, to 183 KiB for clickable usage-link styles in sessions-drawer.css,
 // to 185 KiB for .claude-acp-* styles in claude-launcher.css, to 187 KiB for ACP styles across
 // claude-launcher.css, sessions-drawer.css, and chat.css, to 193 KiB for permission cards,
-// slash-command menu, and subagent tree styles in chat.css, and to 205 KiB for three-pane ACP workbench styles in chat.css.
-const MAX_TOTAL_CSS = 205 * KIB;
+// slash-command menu, and subagent tree styles in chat.css, to 205 KiB for three-pane ACP workbench styles in chat.css,
+// and to 218 KiB for the Chat UX redesign (timeline chevrons, inspector drill-down/breadcrumbs, rail tabs, and narrow drawer).
+const MAX_TOTAL_CSS = 218 * KIB;
 // Modules that must load on demand: the five rarely used screens and the two dialogs, plus the
 // markdown renderer both the viewer and the chat pull in.
 const LAZY_MODULES = [

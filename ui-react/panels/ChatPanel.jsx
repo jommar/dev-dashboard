@@ -3,7 +3,13 @@ import { BoardPanel } from '../components/BoardShell.jsx';
 import { ChatComposer } from '../components/ChatComposer.jsx';
 import { ChatInspector } from '../components/ChatInspector.jsx';
 import { ChatSessionsRail } from '../components/ChatSessionsRail.jsx';
-import { ChatLog, ChatPlanBar } from '../components/ChatTranscript.jsx';
+import {
+  ChatLog,
+  ChatPlanBar,
+  effectiveNodeStatus,
+  isSubagentNode,
+  LiveElapsed,
+} from '../components/ChatTranscript.jsx';
 import { Button, Card } from '../components/Primitives.jsx';
 import { useChatSession } from '../hooks/useChatSession.js';
 import { notifyClaudeTicketsChanged, useClaudeTickets } from '../hooks/useClaudeTickets.js';
@@ -55,6 +61,10 @@ const REFUSAL_WORDS = {
   spawn_failed: 'Could not start {name}. Is the {command} command installed?',
   harness_unsupported: 'This action is not available with {label}.',
   INVALID_MESSAGE: 'A message cannot be empty or longer than 32000 characters.',
+  INVALID_AGENT: 'That ACP agent command is not valid.',
+  invalid_agent: 'That ACP agent command is not valid.',
+  invalid_agent_command:
+    'ACP command cannot be empty, exceed 512 chars, or contain shell metacharacters.',
 };
 const wording = (table, key, harness) => table[key] && say(table[key], harness);
 const refusal = ({ errors, code, detail }, fallback, harness) =>
@@ -135,6 +145,9 @@ const LOCAL_REFUSAL_CODES = new Set([
   'INVALID_PERMISSION',
   'live_at_resume',
   'harness_unsupported',
+  'INVALID_AGENT',
+  'invalid_agent',
+  'invalid_agent_command',
 ]);
 
 function isProviderSendFailure(result) {
@@ -145,14 +158,7 @@ function isProviderSendFailure(result) {
   return !result.status || result.status >= 500;
 }
 
-const PROVIDER_FAILURE_REASONS = new Set([
-  'api_error',
-  'spawn_failed',
-  'acp_protocol_error',
-  'timed_out',
-]);
-
-function deriveConnectionHealth({ online, connectionState, error, providerProblem, view }) {
+function deriveConnectionHealth({ online, connectionState, error, providerProblem }) {
   if (!online) {
     return {
       health: 'offline',
@@ -178,11 +184,7 @@ function deriveConnectionHealth({ online, connectionState, error, providerProble
       banner: '',
     };
   }
-  const providerFailed =
-    view?.state !== 'working' &&
-    view?.turn?.outcome === 'failed' &&
-    PROVIDER_FAILURE_REASONS.has(view.turn.reason);
-  if (connectionState === 'degraded' || error || providerProblem || providerFailed) {
+  if (connectionState === 'degraded' || error || providerProblem) {
     return {
       health: 'degraded',
       label: 'Provider error',
@@ -192,14 +194,41 @@ function deriveConnectionHealth({ online, connectionState, error, providerProble
   return { health: 'healthy', label: 'Connected', banner: '' };
 }
 
-function findNodeById(nodes, id) {
+function findNodePath(nodes, id, trail = []) {
   if (!id) return null;
   for (const node of nodes) {
-    if (node.item.id === id) return node;
-    const nested = findNodeById(node.children, id);
-    if (nested) return nested;
+    if (node.item.id === id) return { node, ancestors: trail };
+    if (node.children?.length > 0) {
+      const nextTrail = [
+        ...trail,
+        { id: node.item.id, label: node.item.title || node.item.name || node.item.id },
+      ];
+      const nested = findNodePath(node.children, id, nextTrail);
+      if (nested) return nested;
+    }
   }
   return null;
+}
+
+function countRunningSubagents(turns, subagentThoughtTails, sessionWorking) {
+  if (!sessionWorking) return 0;
+  let count = 0;
+  const walk = (nodes) => {
+    for (const node of nodes || []) {
+      if (
+        isSubagentNode(node, subagentThoughtTails) &&
+        effectiveNodeStatus(node, subagentThoughtTails, sessionWorking) === 'running'
+      ) {
+        count += 1;
+      }
+      if (node.children?.length > 0) walk(node.children);
+    }
+  };
+  for (const turn of turns || []) {
+    walk(turn.steps);
+    walk(turn.assistantNodes);
+  }
+  return count;
 }
 
 function ChatConversation({
@@ -211,6 +240,8 @@ function ChatConversation({
   onToggleInspector,
   onOpenInspector,
   onCloseInspector,
+  initialDraft = '',
+  onDraftChange,
 }) {
   const harness = useHarness();
   const {
@@ -227,7 +258,8 @@ function ChatConversation({
     session,
   });
   const [acpPref, setAcpPref] = useState(() => getAcpPreference());
-  const [text, setText] = useState('');
+  const [acpAvailability, setAcpAvailability] = useState(() => new Map());
+  const [text, setText] = useState(initialDraft);
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [problem, setProblem] = useState('');
@@ -249,6 +281,30 @@ function ChatConversation({
   const announcement = useTurnChanges(view, notifyClaudeTicketsChanged);
 
   useEffect(() => () => clearTimeout(copyTimer.current), []);
+
+  useEffect(() => {
+    if (!active || session) return undefined;
+    let cancelled = false;
+    fetch('/api/claude/acp/agents')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !Array.isArray(data?.agents)) return;
+        const map = new Map();
+        for (const agent of data.agents) {
+          if (agent?.id) map.set(agent.id, agent.available !== false);
+        }
+        setAcpAvailability(map);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [active, session]);
+
+  const updateText = (next) => {
+    setText(next);
+    onDraftChange?.(next);
+  };
 
   const copyResume = async () => {
     const command = view?.goTo?.command;
@@ -287,7 +343,14 @@ function ChatConversation({
 
   const tree = useMemo(() => (view ? buildChatTree(view.items, view.subagentTails) : []), [view]);
   const turns = useMemo(() => groupChatTurns(tree), [tree]);
-  const selectedNode = useMemo(() => findNodeById(tree, selectedItemId), [tree, selectedItemId]);
+  const selectedPath = useMemo(() => findNodePath(tree, selectedItemId), [tree, selectedItemId]);
+  const selectedNode = selectedPath?.node ?? null;
+  const selectedAncestors = selectedPath?.ancestors ?? [];
+  const runningSubagentCount = useMemo(
+    () => countRunningSubagents(turns, view?.subagentThoughtTails, working),
+    [turns, view?.subagentThoughtTails, working],
+  );
+  const assistantLabel = activeAcp?.label || activeAcp?.agent || '';
 
   const commands = useMemo(() => view?.commands ?? [], [view?.commands]);
   const slashMatch = !blocked && commands.length > 0 ? text.match(/^\/([^\s]*)$/) : null;
@@ -298,11 +361,21 @@ function ChatConversation({
     const contains = [];
     for (const cmd of commands) {
       const lower = cmd.name.toLowerCase();
+      const desc = (cmd.description || '').toLowerCase();
       if (lower.startsWith(slashQuery)) starts.push(cmd);
-      else if (lower.includes(slashQuery)) contains.push(cmd);
+      else if (lower.includes(slashQuery) || (slashQuery && desc.includes(slashQuery)))
+        contains.push(cmd);
     }
     return [...starts, ...contains];
   }, [commands, slashQuery]);
+  const activeCommandHint = useMemo(() => {
+    if (blocked || commands.length === 0) return null;
+    const match = text.match(/^\/([^\s]+)\s/);
+    if (!match) return null;
+    const name = match[1].toLowerCase();
+    const found = commands.find((cmd) => cmd.name.toLowerCase() === name);
+    return found && (found.inputHint || found.description) ? found : null;
+  }, [blocked, commands, text]);
   const menuOpen = Boolean(slashMatch && filteredCommands.length > 0 && !menuDismissed);
   const rawActiveIndex = slashNav.query === slashQuery ? slashNav.index : 0;
   const activeIndex =
@@ -311,7 +384,15 @@ function ChatConversation({
 
   const selectCommand = (cmd) => {
     if (!cmd) return;
-    setText(`/${cmd.name} `);
+    updateText(`/${cmd.name} `);
+    setMenuDismissed(false);
+    setSlashNav({ query: '', index: 0 });
+    field.current?.focus();
+  };
+
+  const openSlashMenu = () => {
+    if (blocked || commands.length === 0) return;
+    if (!text.startsWith('/')) updateText('/');
     setMenuDismissed(false);
     setSlashNav({ query: '', index: 0 });
     field.current?.focus();
@@ -354,7 +435,7 @@ function ChatConversation({
     event.preventDefault();
     const message = text.trim();
     if (message && !blocked && (session || acpPref.command.trim()) && (await deliver(message))) {
-      setText('');
+      updateText('');
     }
   };
 
@@ -408,6 +489,21 @@ function ChatConversation({
     onOpenInspector();
   };
 
+  const handleJumpToItem = (itemId) => {
+    if (!itemId || typeof document === 'undefined') return;
+    const el =
+      document.querySelector(`[data-testid="chat-subagent-tree-${CSS.escape(itemId)}"]`) ||
+      document.querySelector(`[data-testid="chat-tool-${CSS.escape(itemId)}"]`) ||
+      document.querySelector(`[data-testid="chat-tree-node-${CSS.escape(itemId)}"]`);
+    if (!el) return;
+    let cursor = el.parentElement;
+    while (cursor) {
+      if (cursor.tagName === 'DETAILS' && !cursor.open) cursor.open = true;
+      cursor = cursor.parentElement;
+    }
+    el.scrollIntoView({ block: 'center' });
+  };
+
   const handleKeyDown = (event) => {
     if (menuOpen) {
       if (event.key === 'ArrowDown') {
@@ -449,12 +545,13 @@ function ChatConversation({
 
   const canSend =
     !blocked && Boolean(text.trim()) && (Boolean(session) || Boolean(acpPref.command.trim()));
+  const selectedAgentUnavailable =
+    !session && acpPref.agent !== 'custom' && acpAvailability.get(acpPref.agent) === false;
   const connHealth = deriveConnectionHealth({
     online,
     connectionState,
     error,
     providerProblem,
-    view,
   });
 
   return (
@@ -473,6 +570,14 @@ function ChatConversation({
             <span className="chat-state" data-testid="chat-state" data-state={turnPhase(view)}>
               {stateLabel(view)}
             </span>
+          )}
+          {working && view?.runningSince && (
+            <LiveElapsed
+              className="chat-head-elapsed"
+              testId="chat-head-elapsed"
+              startedAt={view.runningSince}
+              live
+            />
           )}
           <span
             className="chat-connection-health"
@@ -509,6 +614,9 @@ function ChatConversation({
               onClick={onToggleInspector}
             >
               {inspectorOpen ? 'Hide inspector' : 'Inspector'}
+              {!inspectorOpen && runningSubagentCount > 0 && (
+                <span className="chat-inspector-toggle-badge">{runningSubagentCount}</span>
+              )}
             </Button>
           </div>
         </header>
@@ -533,6 +641,7 @@ function ChatConversation({
             onInspect={handleInspect}
             turns={turns}
             sessionWorking={working}
+            assistantLabel={assistantLabel}
           />
         ) : !session ? (
           <div className="chat-launch">
@@ -562,11 +671,14 @@ function ChatConversation({
                   setAcpPreference(next);
                 }}
               >
-                {ACP_PRESETS.map((preset) => (
-                  <option key={preset.id} value={preset.id}>
-                    {preset.label}
-                  </option>
-                ))}
+                {ACP_PRESETS.map((preset) => {
+                  const unavailableBinary = acpAvailability.get(preset.id) === false;
+                  return (
+                    <option key={preset.id} value={preset.id}>
+                      {unavailableBinary ? `${preset.label} (not installed)` : preset.label}
+                    </option>
+                  );
+                })}
                 <option value="custom">Custom command</option>
               </select>
               <input
@@ -594,6 +706,17 @@ function ChatConversation({
                 }}
               />
             </div>
+            {selectedAgentUnavailable && (
+              <p className="chat-acp-warn" data-testid="chat-acp-unavailable">
+                <code>{acpPref.command}</code> was not found on PATH. Install it or choose another
+                agent.
+              </p>
+            )}
+            {!acpPref.command.trim() && (
+              <p className="chat-acp-warn" data-testid="chat-acp-empty-cmd">
+                Enter an ACP command to start a session.
+              </p>
+            )}
             <p className="chat-empty" data-testid="chat-empty">
               {say('Send a message to start a new {name} session. It has no ticket.', harness)}
             </p>
@@ -639,7 +762,7 @@ function ChatConversation({
           onSubmitPermission={submitPermission}
           text={text}
           onTextChange={(nextText) => {
-            setText(nextText);
+            updateText(nextText);
             setMenuDismissed(false);
           }}
           onSubmit={submit}
@@ -649,6 +772,7 @@ function ChatConversation({
           commands={commands}
           menuOpen={menuOpen}
           filteredCommands={filteredCommands}
+          activeCommandHint={activeCommandHint}
           activeIndex={activeIndex}
           activeOptionId={activeOptionId}
           menuId={menuId}
@@ -658,6 +782,7 @@ function ChatConversation({
           reasonId={reasonId}
           onKeyDown={handleKeyDown}
           onSelectCommand={selectCommand}
+          onOpenSlashMenu={openSlashMenu}
           canSend={canSend}
           live={live}
           stopping={stopping}
@@ -679,8 +804,10 @@ function ChatConversation({
         copyState={copyState}
         onCopyResume={copyResume}
         selectedNode={selectedNode}
+        ancestors={selectedAncestors}
         onSelectItem={setSelectedItemId}
         onClearSelection={() => setSelectedItemId(null)}
+        onJumpToItem={handleJumpToItem}
         turns={turns}
         sessionWorking={working}
         onClose={onCloseInspector}
@@ -692,7 +819,38 @@ function ChatConversation({
 export function ChatPanel({ active, session }) {
   const claude = useClaudeTickets({ active, source: 'chat' });
   const focusOnMount = useRef(false);
+  const draftsRef = useRef(new Map());
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [narrowInspectorOpen, setNarrowInspectorOpen] = useState(false);
+
+  useEffect(() => {
+    if (!narrowInspectorOpen) return undefined;
+    const onKey = (event) => {
+      if (event.key === 'Escape') setNarrowInspectorOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [narrowInspectorOpen]);
+
+  const isNarrow = () =>
+    typeof window !== 'undefined' && window.matchMedia('(max-width: 1119px)').matches;
+
+  const handleToggleInspector = () => {
+    if (isNarrow()) setNarrowInspectorOpen((open) => !open);
+    else setInspectorOpen((open) => !open);
+  };
+
+  const handleOpenInspector = () => {
+    if (isNarrow()) setNarrowInspectorOpen(true);
+    else setInspectorOpen(true);
+  };
+
+  const handleCloseInspector = () => {
+    if (isNarrow()) setNarrowInspectorOpen(false);
+    else setInspectorOpen(false);
+  };
+
+  const draftKey = session ?? 'new';
 
   const allChats = useMemo(() => {
     const byId = new Map();
@@ -732,19 +890,35 @@ export function ChatPanel({ active, session }) {
       <Card className="board-section chat-workbench-card" data-testid="chat-section">
         <div className="board-body chat-board-body" data-testid="chat-body">
           <div className="board-pane chat-pane">
-            <div className="chat" data-inspector={inspectorOpen ? 'open' : 'closed'}>
+            <div
+              className="chat"
+              data-inspector={inspectorOpen ? 'open' : 'closed'}
+              data-narrow-inspector={narrowInspectorOpen ? 'open' : 'closed'}
+            >
               <ChatSessionsRail chats={allChats} session={session} />
               <ChatConversation
-                key={session ?? 'new'}
+                key={draftKey}
                 active={active}
                 session={session}
                 chats={allChats}
                 focusOnMount={focusOnMount}
-                inspectorOpen={inspectorOpen}
-                onToggleInspector={() => setInspectorOpen((open) => !open)}
-                onOpenInspector={() => setInspectorOpen(true)}
-                onCloseInspector={() => setInspectorOpen(false)}
+                inspectorOpen={inspectorOpen || narrowInspectorOpen}
+                onToggleInspector={handleToggleInspector}
+                onOpenInspector={handleOpenInspector}
+                onCloseInspector={handleCloseInspector}
+                initialDraft={draftsRef.current.get(draftKey) ?? ''}
+                onDraftChange={(val) => {
+                  if (val) draftsRef.current.set(draftKey, val);
+                  else draftsRef.current.delete(draftKey);
+                }}
               />
+              {narrowInspectorOpen && (
+                <div
+                  className="chat-inspector-backdrop"
+                  aria-hidden="true"
+                  onClick={() => setNarrowInspectorOpen(false)}
+                />
+              )}
             </div>
           </div>
         </div>

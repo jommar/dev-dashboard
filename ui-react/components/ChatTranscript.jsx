@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { MarkdownView } from './MarkdownView.jsx';
 import { Button } from './Primitives.jsx';
 import { useHarness } from '../lib/harness-context.js';
@@ -9,6 +9,29 @@ const COPIED_MS = 2000;
 const FOLLOW_SLACK_PX = 24;
 const ELAPSED_TICK_MS = 1000;
 const ACTIVE_STATUSES = new Set(['running', 'pending', 'in_progress']);
+
+// Shared 1-second clock so all live elapsed timers tick in unison with a single interval.
+const clockListeners = new Set();
+let clockInterval = null;
+let clockNow = Date.now();
+
+function subscribeClock(listener) {
+  clockListeners.add(listener);
+  if (!clockInterval) {
+    clockNow = Date.now();
+    clockInterval = setInterval(() => {
+      clockNow = Date.now();
+      for (const fn of clockListeners) fn(clockNow);
+    }, ELAPSED_TICK_MS);
+  }
+  return () => {
+    clockListeners.delete(listener);
+    if (clockListeners.size === 0 && clockInterval) {
+      clearInterval(clockInterval);
+      clockInterval = null;
+    }
+  };
+}
 
 export function formatLocation(loc) {
   if (!loc) return '';
@@ -36,6 +59,19 @@ export function effectiveNodeStatus(node, subagentThoughtTails, sessionWorking =
   if (isBranchActive(node, subagentThoughtTails, sessionWorking)) return 'running';
   if (node.item.kind === 'tool') return node.item.result?.isError ? 'failed' : 'done';
   return ACTIVE_STATUSES.has(node.item.status) ? 'done' : node.item.status || 'done';
+}
+
+export function isSubagentNode(node, subagentThoughtTails) {
+  if (!node?.item) return false;
+  if (node.item.kind === 'subagent') return true;
+  if (node.item.kind === 'tool') {
+    return (
+      (node.children?.length ?? 0) > 0 ||
+      Boolean(node.tail) ||
+      Boolean(subagentThoughtTails?.[node.item.id])
+    );
+  }
+  return false;
 }
 
 export function branchTiming(node, subagentThoughtTails, sessionWorking = true) {
@@ -74,12 +110,11 @@ export function branchTiming(node, subagentThoughtTails, sessionWorking = true) 
 }
 
 export function LiveElapsed({ startedAt, endedAt, live = true, className, testId }) {
-  const [now, setNow] = useState(() => Date.now());
   const ticking = Boolean(live && startedAt && !endedAt);
+  const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!ticking) return undefined;
-    const timer = setInterval(() => setNow(Date.now()), ELAPSED_TICK_MS);
-    return () => clearInterval(timer);
+    return subscribeClock(setNow);
   }, [ticking]);
   const label = startedAt && (endedAt || live) ? elapsedLabel(startedAt, endedAt, now) : '';
   if (!label) return null;
@@ -116,10 +151,29 @@ const codeText = (node) =>
     .join('')
     .replace(/\n$/, '');
 
+const codeLanguage = (node) => {
+  const className = node?.children?.[0]?.properties?.className;
+  const list = Array.isArray(className)
+    ? className
+    : typeof className === 'string'
+      ? [className]
+      : [];
+  for (const token of list) {
+    if (typeof token === 'string' && token.startsWith('language-')) {
+      return token.slice('language-'.length);
+    }
+  }
+  return '';
+};
+
 function CodeBlock({ node, children }) {
+  const lang = codeLanguage(node);
   return (
     <div className="chat-code">
-      <CopyButton text={codeText(node)} label="Copy code" />
+      <div className="chat-code-bar">
+        <span className="chat-code-lang">{lang || 'code'}</span>
+        <CopyButton text={codeText(node)} label="Copy code" className="subtle chat-code-copy" />
+      </div>
       <pre>{children}</pre>
     </div>
   );
@@ -131,17 +185,23 @@ export function ChatPlanList({ entries }) {
     <ol className="chat-plan-list">
       {entries.map((entry, idx) => {
         const status = String(entry.status || 'pending');
+        const priority = entry.priority ? String(entry.priority) : '';
         return (
           <li
             key={`${idx}-${entry.content}`}
             className="chat-plan-item"
             data-status={status}
-            data-priority={entry.priority}
+            data-priority={priority || undefined}
           >
             <span className="chat-plan-status" data-status={status}>
               {status.replace('_', ' ')}
             </span>
             <span className="chat-plan-content">{entry.content}</span>
+            {priority && priority !== 'medium' && (
+              <span className="chat-plan-priority" data-priority={priority}>
+                {priority}
+              </span>
+            )}
           </li>
         );
       })}
@@ -152,29 +212,54 @@ export function ChatPlanList({ entries }) {
 export function ChatPlanBar({ entries }) {
   if (!Array.isArray(entries) || entries.length === 0) return null;
   const completed = entries.filter((entry) => entry.status === 'completed').length;
+  const activeEntry = entries.find((entry) => entry.status === 'in_progress');
+  const pct = Math.round((completed / entries.length) * 100);
   return (
-    <section className="chat-plan" aria-label="Agent plan" data-testid="chat-plan">
-      <header className="chat-plan-head">
+    <details className="chat-plan" open aria-label="Agent plan" data-testid="chat-plan">
+      <summary className="chat-plan-head">
         <span className="chat-plan-title">Plan</span>
+        {activeEntry && <span className="chat-plan-active">{activeEntry.content}</span>}
         <span className="chat-plan-progress">
           {completed}/{entries.length} completed
         </span>
-      </header>
-      <ChatPlanList entries={entries} />
-    </section>
+      </summary>
+      <div className="chat-plan-meter" aria-hidden="true">
+        <span className="chat-plan-meter-fill" style={{ width: `${pct}%` }} />
+      </div>
+      <div className="chat-plan-body">
+        <ChatPlanList entries={entries} />
+      </div>
+    </details>
   );
 }
 
+function previewSnippet(text, max = 96) {
+  const first = String(text ?? '')
+    .trim()
+    .split(/\r?\n/)[0]
+    ?.trim();
+  if (!first) return '';
+  return first.length > max ? `${first.slice(0, max - 1)}…` : first;
+}
+
 const ChatThought = memo(function ChatThought({ item }) {
+  const snippet = previewSnippet(item.text);
   return (
     <details className="chat-thought" data-testid={`chat-thought-${item.id}`}>
-      <summary className="chat-thought-summary">Thought</summary>
+      <summary className="chat-thought-summary">
+        <span className="chat-thought-label">Thought</span>
+        {snippet && <span className="chat-thought-preview">{snippet}</span>}
+      </summary>
       <p className="chat-thought-text">{item.text}</p>
     </details>
   );
 });
 
 function ChatThoughtTail({ text, parentId }) {
+  const bodyRef = useRef(null);
+  useLayoutEffect(() => {
+    if (bodyRef.current) bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
+  }, [text]);
   return (
     <details
       className="chat-thought"
@@ -182,19 +267,24 @@ function ChatThoughtTail({ text, parentId }) {
       open
       data-testid={parentId ? `chat-thought-tail-${parentId}` : 'chat-thought-tail'}
     >
-      <summary className="chat-thought-summary">Thinking…</summary>
-      <p className="chat-thought-text">{text}</p>
+      <summary className="chat-thought-summary">
+        <span className="chat-thought-label">Thinking…</span>
+      </summary>
+      <p ref={bodyRef} className="chat-thought-text">
+        {text}
+      </p>
     </details>
   );
 }
 
-const ChatMessage = memo(function ChatMessage({ item }) {
+const ChatMessage = memo(function ChatMessage({ item, assistantLabel }) {
   const { name } = useHarness();
   const mine = item.kind === 'user';
+  const speaker = mine ? 'You' : assistantLabel || name;
   return (
     <article className="chat-message" data-kind={item.kind} data-testid={`chat-message-${item.id}`}>
       <header className="chat-message-head">
-        <span className="chat-who">{mine ? 'You' : name}</span>
+        <span className="chat-who">{speaker}</span>
         <CopyButton
           text={item.text}
           label="Copy"
@@ -270,12 +360,24 @@ const ChatToolChip = memo(function ChatToolChip({
         )}
       </summary>
       <div className="chat-tool-body">
+        {locations.length > 0 && (
+          <>
+            <span className="chat-tool-label">Locations</span>
+            <ul className="chat-tool-locs">
+              {locations.map((loc) => (
+                <li key={loc}>
+                  <code>{loc}</code>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
         <span className="chat-tool-label">Input</span>
         <pre>{item.input}</pre>
         {item.result && (
           <>
             <span className="chat-tool-label">{item.result.isError ? 'Error' : 'Result'}</span>
-            <pre>{item.result.text}</pre>
+            <pre data-error={item.result.isError ? 'true' : undefined}>{item.result.text}</pre>
           </>
         )}
         {item.truncated && <p className="chat-tool-cut">Shortened for display.</p>}
@@ -284,7 +386,7 @@ const ChatToolChip = memo(function ChatToolChip({
   );
 });
 
-function ChatTail({ text, parentId }) {
+function ChatTail({ text, parentId, assistantLabel }) {
   const { name } = useHarness();
   return (
     <div
@@ -292,7 +394,7 @@ function ChatTail({ text, parentId }) {
       data-kind="assistant"
       data-subagent={parentId ? 'true' : undefined}
     >
-      <span className="chat-who">{parentId ? 'Subagent' : name}</span>
+      <span className="chat-who">{parentId ? 'Subagent' : assistantLabel || name}</span>
       <p className="chat-plain" data-testid={parentId ? `chat-tail-${parentId}` : 'chat-tail'}>
         {text}
       </p>
@@ -300,33 +402,55 @@ function ChatTail({ text, parentId }) {
   );
 }
 
+function activeStepPreview(active, subThought, tail) {
+  if (active.length > 0) {
+    const latest = active[active.length - 1];
+    const loc = Array.isArray(latest.item.locations)
+      ? formatLocation(latest.item.locations[0])
+      : '';
+    const title = latest.item.title || latest.item.name || latest.item.task || '';
+    return loc ? `${title} · ${loc}` : title;
+  }
+  if (subThought) return 'Thinking…';
+  if (tail) return previewSnippet(tail, 60);
+  return '';
+}
+
 function SubagentBranch({
   node,
   label,
   task,
+  toolKind,
   status,
   timing,
   selectedId,
   onInspect,
   subagentThoughtTails,
   sessionWorking,
+  assistantLabel,
 }) {
   const [expanded, setExpanded] = useState(false);
   const count = node.children.length;
   const subThought = subagentThoughtTails?.[node.item.id] ?? '';
+  const liveSuffix = node.tail || subThought ? ' · live' : '';
   const countLabel =
-    count > 0
-      ? `${count} ${count === 1 ? 'step' : 'steps'}${node.tail ? ' · live' : ''}`
-      : 'streaming';
+    count > 0 ? `${count} ${count === 1 ? 'step' : 'steps'}${liveSuffix}` : 'streaming';
 
   const completed = [];
   const active = [];
+  let failedCompleted = 0;
   for (const child of node.children) {
-    if (isBranchActive(child, subagentThoughtTails, sessionWorking)) active.push(child);
-    else completed.push(child);
+    if (isBranchActive(child, subagentThoughtTails, sessionWorking)) {
+      active.push(child);
+    } else {
+      completed.push(child);
+      if (effectiveNodeStatus(child, subagentThoughtTails, sessionWorking) === 'failed') {
+        failedCompleted += 1;
+      }
+    }
   }
-  const compactDone =
-    completed.length > 0 && (active.length > 0 || Boolean(node.tail || subThought));
+  const livePreview =
+    status === 'running' && !expanded ? activeStepPreview(active, subThought, node.tail) : '';
 
   const renderChild = (child) => (
     <TranscriptNode
@@ -336,6 +460,7 @@ function SubagentBranch({
       onInspect={onInspect}
       subagentThoughtTails={subagentThoughtTails}
       sessionWorking={sessionWorking}
+      assistantLabel={assistantLabel}
     />
   );
 
@@ -343,16 +468,16 @@ function SubagentBranch({
     <details
       className="chat-subagent-tree"
       data-status={status}
-      data-selected={
-        node.item.kind === 'subagent' && selectedId === node.item.id ? 'true' : undefined
-      }
+      data-selected={selectedId === node.item.id ? 'true' : undefined}
       data-testid={`chat-subagent-tree-${node.item.id}`}
       open={expanded}
       onToggle={(event) => setExpanded(event.currentTarget.open)}
     >
       <summary className="chat-subagent-summary">
+        {toolKind && <span className="chat-tool-kind">{toolKind}</span>}
         <span className="chat-subagent-label">{label}</span>
         {task && <span className="chat-subagent-task">{task}</span>}
+        {livePreview && <span className="chat-subagent-live-preview">{livePreview}</span>}
         <span className="chat-subagent-count">{countLabel}</span>
         <LiveElapsed
           className="chat-subagent-elapsed"
@@ -365,7 +490,7 @@ function SubagentBranch({
           {status === 'running' && <span className="chat-subagent-dot" aria-hidden="true" />}
           {status === 'running' ? 'Working' : status}
         </span>
-        {node.item.kind === 'subagent' && onInspect && (
+        {onInspect && (
           <button
             type="button"
             className="btn subtle chat-tool-inspect"
@@ -381,27 +506,41 @@ function SubagentBranch({
         )}
       </summary>
       <div className="chat-subagent-children">
-        {compactDone ? (
-          <>
-            <details className="chat-subagent-done">
-              <summary className="chat-subagent-done-summary">
+        {completed.length > 0 && (
+          <details
+            className="chat-subagent-done"
+            data-failed={failedCompleted > 0 ? 'true' : undefined}
+            data-testid={`chat-subagent-done-${node.item.id}`}
+          >
+            <summary className="chat-subagent-done-summary">
+              <span>
                 {completed.length} completed {completed.length === 1 ? 'step' : 'steps'}
-              </summary>
-              <div className="chat-subagent-done-list">{completed.map(renderChild)}</div>
-            </details>
-            {active.map(renderChild)}
-          </>
-        ) : (
-          node.children.map(renderChild)
+              </span>
+              {failedCompleted > 0 && (
+                <span className="chat-subagent-done-failed"> · {failedCompleted} failed</span>
+              )}
+            </summary>
+            <div className="chat-subagent-done-list">{completed.map(renderChild)}</div>
+          </details>
         )}
+        {active.map(renderChild)}
         {subThought && <ChatThoughtTail text={subThought} parentId={node.item.id} />}
-        {node.tail && <ChatTail text={node.tail} parentId={node.item.id} />}
+        {node.tail && (
+          <ChatTail text={node.tail} parentId={node.item.id} assistantLabel={assistantLabel} />
+        )}
       </div>
     </details>
   );
 }
 
-function TranscriptNode({ node, selectedId, onInspect, subagentThoughtTails, sessionWorking }) {
+function TranscriptNode({
+  node,
+  selectedId,
+  onInspect,
+  subagentThoughtTails,
+  sessionWorking,
+  assistantLabel,
+}) {
   const { item, children, tail } = node;
   if (item.kind === 'thought') return <ChatThought item={item} />;
   if (item.kind === 'subagent') {
@@ -418,6 +557,7 @@ function TranscriptNode({ node, selectedId, onInspect, subagentThoughtTails, ses
         onInspect={onInspect}
         subagentThoughtTails={subagentThoughtTails}
         sessionWorking={sessionWorking}
+        assistantLabel={assistantLabel}
       />
     );
   }
@@ -439,30 +579,23 @@ function TranscriptNode({ node, selectedId, onInspect, subagentThoughtTails, ses
     const branchTask = item.title && item.name && item.title !== item.name ? item.name : '';
     return (
       <div className="chat-tree-node" data-testid={`chat-tree-node-${item.id}`}>
-        <ChatToolChip
-          item={item}
-          status={status}
-          startedAt={timing.startedAt}
-          endedAt={timing.endedAt}
-          sessionWorking={sessionWorking}
-          selected={selectedId === item.id}
-          onInspect={onInspect}
-        />
         <SubagentBranch
           node={node}
           label={branchLabel}
           task={branchTask}
+          toolKind={item.toolKind}
           status={status}
           timing={timing}
           selectedId={selectedId}
           onInspect={onInspect}
           subagentThoughtTails={subagentThoughtTails}
           sessionWorking={sessionWorking}
+          assistantLabel={assistantLabel}
         />
       </div>
     );
   }
-  return <ChatMessage item={item} />;
+  return <ChatMessage item={item} assistantLabel={assistantLabel} />;
 }
 
 function turnSummaryParts(turn) {
@@ -485,9 +618,11 @@ export function ChatLog({
   onInspect = null,
   turns: providedTurns = null,
   sessionWorking = true,
+  assistantLabel = '',
 }) {
   const log = useRef(null);
   const following = useRef(true);
+  const [showJump, setShowJump] = useState(false);
   const lastSent = useRef(null);
   const computedTurns = useMemo(
     () => (providedTurns ? null : groupChatTurns(buildChatTree(items, subagentTails))),
@@ -497,65 +632,98 @@ export function ChatLog({
 
   useLayoutEffect(() => {
     const sent = items.findLast(({ kind }) => kind === 'user')?.id;
-    if (sent !== lastSent.current) following.current = true;
+    if (sent !== lastSent.current) {
+      following.current = true;
+      setShowJump(false);
+    }
     lastSent.current = sent;
-    if (following.current) log.current.scrollTop = log.current.scrollHeight;
+    if (following.current && log.current) {
+      log.current.scrollTop = log.current.scrollHeight;
+    }
   }, [items, tail, thoughtTail, subagentTails, subagentThoughtTails]);
 
+  const jumpToLatest = useCallback(() => {
+    if (!log.current) return;
+    following.current = true;
+    setShowJump(false);
+    log.current.scrollTop = log.current.scrollHeight;
+  }, []);
+
   return (
-    <div
-      ref={log}
-      className="chat-log"
-      role="log"
-      aria-live="off"
-      aria-label="Conversation"
-      tabIndex={0}
-      data-testid="chat-log"
-      onScroll={() => {
-        const { scrollHeight, scrollTop, clientHeight } = log.current;
-        following.current = scrollHeight - scrollTop - clientHeight <= FOLLOW_SLACK_PX;
-      }}
-    >
-      {turns.map((turn, idx) => {
-        const isLast = idx === turns.length - 1;
-        const summary = turnSummaryParts(turn);
-        return (
-          <section key={turn.id} className="chat-turn" data-testid={`chat-turn-${turn.id}`}>
-            {turn.userNode && <ChatMessage item={turn.userNode.item} />}
-            {turn.steps.length > 0 && (
-              <div className="chat-turn-steps">
-                {summary.length > 0 && (
-                  <div className="chat-turn-summary">{summary.join(' · ')}</div>
-                )}
-                {turn.steps.map((step) => (
-                  <TranscriptNode
-                    key={step.item.id}
-                    node={step}
-                    selectedId={selectedId}
-                    onInspect={onInspect}
-                    subagentThoughtTails={subagentThoughtTails}
-                    sessionWorking={sessionWorking}
-                  />
-                ))}
-              </div>
-            )}
-            {isLast && thoughtTail && <ChatThoughtTail text={thoughtTail} />}
-            {turn.assistantNodes.map((node) => (
-              <TranscriptNode
-                key={node.item.id}
-                node={node}
-                selectedId={selectedId}
-                onInspect={onInspect}
-                subagentThoughtTails={subagentThoughtTails}
-                sessionWorking={sessionWorking}
-              />
-            ))}
-            {isLast && tail && <ChatTail text={tail} />}
-          </section>
-        );
-      })}
-      {turns.length === 0 && thoughtTail && <ChatThoughtTail text={thoughtTail} />}
-      {turns.length === 0 && tail && <ChatTail text={tail} />}
+    <div className="chat-log-wrap">
+      <div
+        ref={log}
+        className="chat-log"
+        role="log"
+        aria-live="off"
+        aria-label="Conversation"
+        tabIndex={0}
+        data-testid="chat-log"
+        onScroll={() => {
+          const { scrollHeight, scrollTop, clientHeight } = log.current;
+          const atBottom = scrollHeight - scrollTop - clientHeight <= FOLLOW_SLACK_PX;
+          following.current = atBottom;
+          const shouldShow = !atBottom && scrollHeight > clientHeight + 120;
+          setShowJump((prev) => (prev === shouldShow ? prev : shouldShow));
+        }}
+      >
+        {turns.map((turn, idx) => {
+          const isLast = idx === turns.length - 1;
+          const summary = turnSummaryParts(turn);
+          return (
+            <section key={turn.id} className="chat-turn" data-testid={`chat-turn-${turn.id}`}>
+              {turn.userNode && (
+                <ChatMessage item={turn.userNode.item} assistantLabel={assistantLabel} />
+              )}
+              {turn.steps.length > 0 && (
+                <details className="chat-turn-steps" open>
+                  <summary className="chat-turn-summary">
+                    {summary.length > 0 ? summary.join(' · ') : `${turn.steps.length} steps`}
+                  </summary>
+                  <div className="chat-turn-steps-body">
+                    {turn.steps.map((step) => (
+                      <TranscriptNode
+                        key={step.item.id}
+                        node={step}
+                        selectedId={selectedId}
+                        onInspect={onInspect}
+                        subagentThoughtTails={subagentThoughtTails}
+                        sessionWorking={sessionWorking}
+                        assistantLabel={assistantLabel}
+                      />
+                    ))}
+                  </div>
+                </details>
+              )}
+              {isLast && thoughtTail && <ChatThoughtTail text={thoughtTail} />}
+              {turn.assistantNodes.map((node) => (
+                <TranscriptNode
+                  key={node.item.id}
+                  node={node}
+                  selectedId={selectedId}
+                  onInspect={onInspect}
+                  subagentThoughtTails={subagentThoughtTails}
+                  sessionWorking={sessionWorking}
+                  assistantLabel={assistantLabel}
+                />
+              ))}
+              {isLast && tail && <ChatTail text={tail} assistantLabel={assistantLabel} />}
+            </section>
+          );
+        })}
+        {turns.length === 0 && thoughtTail && <ChatThoughtTail text={thoughtTail} />}
+        {turns.length === 0 && tail && <ChatTail text={tail} assistantLabel={assistantLabel} />}
+      </div>
+      {showJump && (
+        <button
+          type="button"
+          className="btn subtle chat-jump-latest"
+          data-testid="chat-jump-latest"
+          onClick={jumpToLatest}
+        >
+          ↓ {sessionWorking ? 'Live output' : 'Jump to latest'}
+        </button>
+      )}
     </div>
   );
 }

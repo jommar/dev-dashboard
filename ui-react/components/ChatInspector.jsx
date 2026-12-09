@@ -5,11 +5,56 @@ import {
   CopyButton,
   effectiveNodeStatus,
   formatLocation,
+  isSubagentNode,
   LiveElapsed,
 } from './ChatTranscript.jsx';
 import { tokensLabel } from '../../ui/format-tokens.js';
 
-function ToolDetail({ node, subagentThoughtTails, sessionWorking }) {
+function formatPayload(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return raw;
+  try {
+    return JSON.stringify(JSON.parse(trimmed), null, 2);
+  } catch {
+    return raw;
+  }
+}
+
+function PayloadSection({ title, text, isError = false }) {
+  if (!text) return null;
+  const formatted = formatPayload(text);
+  return (
+    <section className="chat-inspector-section">
+      <div className="chat-inspector-section-head">
+        <h4 className="chat-inspector-label">{title}</h4>
+        <CopyButton text={text} label="Copy" className="subtle chat-inspector-copy" />
+      </div>
+      <pre className="chat-inspector-pre" data-error={isError ? 'true' : undefined}>
+        {formatted}
+      </pre>
+    </section>
+  );
+}
+
+function LocationsSection({ locations }) {
+  if (!locations.length) return null;
+  return (
+    <section className="chat-inspector-section">
+      <h4 className="chat-inspector-label">Locations</h4>
+      <ul className="chat-inspector-locs">
+        {locations.map((loc) => (
+          <li key={loc} className="chat-inspector-loc-item">
+            <code className="chat-inspector-loc">{loc}</code>
+            <CopyButton text={loc} label="Copy" className="subtle chat-inspector-copy" />
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function ToolDetail({ node, subagentThoughtTails, sessionWorking, onJumpToItem }) {
   const { item } = node;
   const status = effectiveNodeStatus(node, subagentThoughtTails, sessionWorking);
   const timing = branchTiming(node, subagentThoughtTails, sessionWorking);
@@ -38,64 +83,70 @@ function ToolDetail({ node, subagentThoughtTails, sessionWorking }) {
             endedAt={timing.endedAt}
             live={timing.active}
           />
+          {onJumpToItem && (
+            <button
+              type="button"
+              className="btn subtle chat-inspector-jump"
+              onClick={() => onJumpToItem(item.id)}
+            >
+              Show in chat
+            </button>
+          )}
         </div>
         {item.title && item.title !== item.name && (
           <p className="chat-inspector-subtitle">{item.title}</p>
         )}
       </div>
 
-      {locations.length > 0 && (
-        <section className="chat-inspector-section">
-          <h4 className="chat-inspector-label">Locations</h4>
-          <ul className="chat-inspector-locs">
-            {locations.map((loc) => (
-              <li key={loc} className="chat-inspector-loc-item">
-                <code className="chat-inspector-loc">{loc}</code>
-                <CopyButton text={loc} label="Copy" className="subtle chat-inspector-copy" />
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-
-      {item.input && (
-        <section className="chat-inspector-section">
-          <h4 className="chat-inspector-label">Input</h4>
-          <pre className="chat-inspector-pre">{item.input}</pre>
-        </section>
-      )}
-
+      <LocationsSection locations={locations} />
+      <PayloadSection title="Input" text={item.input} />
       {item.result && (
-        <section className="chat-inspector-section">
-          <h4 className="chat-inspector-label">{item.result.isError ? 'Error' : 'Result'}</h4>
-          <pre className="chat-inspector-pre">{item.result.text}</pre>
-        </section>
+        <PayloadSection
+          title={item.result.isError ? 'Error' : 'Result'}
+          text={item.result.text}
+          isError={Boolean(item.result.isError)}
+        />
       )}
-
       {item.truncated && <p className="chat-tool-cut">Shortened for display.</p>}
     </div>
   );
 }
 
-function SubagentDetail({ node, subagentThoughtTails, sessionWorking }) {
-  const { item, children } = node;
+function SubagentDetail({
+  node,
+  subagentThoughtTails,
+  sessionWorking,
+  onSelectItem,
+  onJumpToItem,
+}) {
+  const { item, children = [], tail } = node;
   const status = effectiveNodeStatus(node, subagentThoughtTails, sessionWorking);
   const timing = branchTiming(node, subagentThoughtTails, sessionWorking);
+  const subThought = subagentThoughtTails?.[item.id] ?? '';
+  const displayName = item.title || item.name || item.toolName || 'Subagent';
+  const subtitle =
+    item.task && item.task !== item.id
+      ? item.task
+      : item.title && item.name && item.title !== item.name
+        ? item.name
+        : '';
+  const locations = Array.isArray(item.locations)
+    ? item.locations.map(formatLocation).filter(Boolean)
+    : [];
 
   return (
     <div className="chat-inspector-body">
       <div className="chat-inspector-card">
         <div className="chat-inspector-title-row">
-          <strong className="chat-inspector-name">{item.name || 'Subagent'}</strong>
+          <strong className="chat-inspector-name">{displayName}</strong>
           <span className="chat-subagent-status" data-status={status}>
             {status === 'running' && <span className="chat-subagent-dot" aria-hidden="true" />}
             {status === 'running' ? 'Working' : status}
           </span>
         </div>
-        {item.task && item.task !== item.id && (
-          <p className="chat-inspector-subtitle">{item.task}</p>
-        )}
+        {subtitle && <p className="chat-inspector-subtitle">{subtitle}</p>}
         <div className="chat-inspector-tags">
+          {item.toolKind && <span className="chat-inspector-tag">{item.toolKind}</span>}
           <span className="chat-inspector-tag">
             {children.length} {children.length === 1 ? 'step' : 'steps'}
           </span>
@@ -105,43 +156,120 @@ function SubagentDetail({ node, subagentThoughtTails, sessionWorking }) {
             endedAt={timing.endedAt}
             live={timing.active}
           />
+          {onJumpToItem && (
+            <button
+              type="button"
+              className="btn subtle chat-inspector-jump"
+              onClick={() => onJumpToItem(item.id)}
+            >
+              Show in chat
+            </button>
+          )}
         </div>
       </div>
 
+      {subThought && (
+        <section className="chat-inspector-section">
+          <h4 className="chat-inspector-label">Thinking…</h4>
+          <pre className="chat-inspector-pre">{subThought}</pre>
+        </section>
+      )}
+
+      {tail && (
+        <section className="chat-inspector-section">
+          <h4 className="chat-inspector-label">Live output</h4>
+          <pre className="chat-inspector-pre">{tail}</pre>
+        </section>
+      )}
+
       {children.length > 0 && (
         <section className="chat-inspector-section">
-          <h4 className="chat-inspector-label">Steps</h4>
+          <h4 className="chat-inspector-label">Steps ({children.length})</h4>
           <ul className="chat-inspector-steps">
-            {children.map((child) => (
-              <li key={child.item.id} className="chat-inspector-step">
-                <span className="chat-inspector-step-kind">{child.item.kind}</span>
-                <span className="chat-inspector-step-name">
-                  {child.item.name ||
-                    child.item.title ||
-                    child.item.text?.slice(0, 60) ||
-                    child.item.id}
-                </span>
-              </li>
-            ))}
+            {children.map((child) => {
+              const childStatus = effectiveNodeStatus(child, subagentThoughtTails, sessionWorking);
+              const childTiming = branchTiming(child, subagentThoughtTails, sessionWorking);
+              const childLabel =
+                child.item.title ||
+                child.item.name ||
+                child.item.text?.slice(0, 60) ||
+                child.item.id;
+              const inspectable = child.item.kind === 'tool' || child.item.kind === 'subagent';
+              return (
+                <li key={child.item.id} className="chat-inspector-step-item">
+                  {inspectable && onSelectItem ? (
+                    <button
+                      type="button"
+                      className="chat-inspector-step chat-inspector-step-btn"
+                      data-status={childStatus}
+                      data-testid={`chat-inspector-step-${child.item.id}`}
+                      onClick={() => onSelectItem(child.item.id)}
+                    >
+                      <span className="chat-inspector-step-kind">
+                        {child.item.toolKind || child.item.kind}
+                      </span>
+                      <span className="chat-inspector-step-name">{childLabel}</span>
+                      <LiveElapsed
+                        className="chat-inspector-step-elapsed"
+                        startedAt={childTiming.startedAt}
+                        endedAt={childTiming.endedAt}
+                        live={childTiming.active}
+                      />
+                      <span className="chat-inspector-step-status" data-status={childStatus}>
+                        {childStatus === 'running' ? '●' : childStatus === 'failed' ? '!' : '✓'}
+                      </span>
+                    </button>
+                  ) : (
+                    <div className="chat-inspector-step" data-status={childStatus}>
+                      <span className="chat-inspector-step-kind">{child.item.kind}</span>
+                      <span className="chat-inspector-step-name">{childLabel}</span>
+                    </div>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         </section>
+      )}
+
+      {item.prompt && <PayloadSection title="Prompt" text={item.prompt} />}
+      <LocationsSection locations={locations} />
+      {item.input && (
+        <details className="chat-inspector-disclosure">
+          <summary className="chat-inspector-disclosure-summary">Tool input</summary>
+          <PayloadSection title="Input" text={item.input} />
+        </details>
+      )}
+      {item.result && (
+        <details className="chat-inspector-disclosure">
+          <summary className="chat-inspector-disclosure-summary">
+            {item.result.isError ? 'Tool error' : 'Tool result'}
+          </summary>
+          <PayloadSection
+            title={item.result.isError ? 'Error' : 'Result'}
+            text={item.result.text}
+            isError={Boolean(item.result.isError)}
+          />
+        </details>
       )}
     </div>
   );
 }
 
-function collectSubagents(turns) {
+function collectSubagents(turns, subagentThoughtTails) {
   const out = [];
   const walk = (nodes) => {
     for (const node of nodes || []) {
-      const { item, children } = node;
-      if (item.kind === 'subagent' || (item.kind === 'tool' && children?.length > 0)) {
+      if (isSubagentNode(node, subagentThoughtTails)) {
         out.push(node);
       }
-      if (children?.length > 0) walk(children);
+      if (node.children?.length > 0) walk(node.children);
     }
   };
-  for (const turn of turns || []) walk(turn.items);
+  for (const turn of turns || []) {
+    walk(turn.steps);
+    walk(turn.assistantNodes);
+  }
   return out;
 }
 
@@ -153,6 +281,7 @@ function activeChildLabel(node, subagentThoughtTails, sessionWorking) {
       return child.item.title || child.item.name || child.item.task || '';
     }
   }
+  if (subagentThoughtTails?.[node.item.id]) return 'Thinking…';
   return '';
 }
 
@@ -209,7 +338,7 @@ function SessionOverview({
     { tools: 0, failed: 0 },
   );
   const plan = Array.isArray(view?.plan) ? view.plan : [];
-  const subagents = collectSubagents(turns).map((node) => ({
+  const subagents = collectSubagents(turns, subagentThoughtTails).map((node) => ({
     node,
     status: effectiveNodeStatus(node, subagentThoughtTails, sessionWorking),
     timing: branchTiming(node, subagentThoughtTails, sessionWorking),
@@ -221,7 +350,7 @@ function SessionOverview({
     return (
       <div className="chat-inspector-body">
         <p className="chat-inspector-empty">
-          Start a session to inspect tool calls, file locations, and execution plans.
+          Start a session to inspect tool calls, subagents, file locations, and execution plans.
         </p>
       </div>
     );
@@ -249,50 +378,62 @@ function SessionOverview({
 
       <section className="chat-inspector-section">
         <h4 className="chat-inspector-label">Session</h4>
-        <dl className="chat-inspector-meta">
-          {(activeAcp?.label || activeAcp?.agent) && (
-            <>
-              <dt>Agent</dt>
-              <dd>{activeAcp.label || activeAcp.agent}</dd>
-            </>
+        <div className="chat-inspector-stats">
+          <div className="chat-inspector-stat">
+            <span className="chat-inspector-stat-label">Turns</span>
+            <strong className="chat-inspector-stat-val">{turns.length}</strong>
+          </div>
+          <div className="chat-inspector-stat">
+            <span className="chat-inspector-stat-label">Tools</span>
+            <strong className="chat-inspector-stat-val">
+              {totals.tools}
+              {totals.failed > 0 && (
+                <span className="chat-inspector-stat-err"> ({totals.failed} failed)</span>
+              )}
+            </strong>
+          </div>
+          <div className="chat-inspector-stat">
+            <span className="chat-inspector-stat-label">Subagents</span>
+            <strong className="chat-inspector-stat-val">
+              {subagents.length}
+              {runningSubagents.length > 0 && (
+                <span className="chat-inspector-stat-live">
+                  {' '}
+                  ({runningSubagents.length} active)
+                </span>
+              )}
+            </strong>
+          </div>
+          {(usage?.total > 0 || cost) && (
+            <div className="chat-inspector-stat">
+              <span className="chat-inspector-stat-label">
+                {usage?.total > 0 ? 'Tokens' : 'Cost'}
+              </span>
+              <strong className="chat-inspector-stat-val">
+                {usage?.total > 0 ? tokensLabel(usage) : cost}
+                {usage?.total > 0 && cost ? ` · ${cost}` : ''}
+              </strong>
+            </div>
           )}
-          {activeAcp?.command && (
-            <>
-              <dt>Command</dt>
-              <dd>
-                <code>{activeAcp.command}</code>
-              </dd>
-            </>
-          )}
-          <dt>Turns</dt>
-          <dd>{turns.length}</dd>
-          <dt>Tools</dt>
-          <dd>
-            {totals.tools}
-            {totals.failed > 0 ? ` (${totals.failed} failed)` : ''}
-          </dd>
-          {subagents.length > 0 && (
-            <>
-              <dt>Subagents</dt>
-              <dd>
-                {subagents.length}
-                {runningSubagents.length > 0 ? ` (${runningSubagents.length} working)` : ''}
-              </dd>
-            </>
-          )}
-          {cost && (
-            <>
-              <dt>Cost</dt>
-              <dd>{cost}</dd>
-            </>
-          )}
-          {usage?.total > 0 && (
-            <>
-              <dt>Tokens</dt>
-              <dd>{tokensLabel(usage)}</dd>
-            </>
-          )}
-        </dl>
+        </div>
+        {(activeAcp?.label || activeAcp?.agent || activeAcp?.command) && (
+          <dl className="chat-inspector-meta">
+            {(activeAcp?.label || activeAcp?.agent) && (
+              <>
+                <dt>Agent</dt>
+                <dd>{activeAcp.label || activeAcp.agent}</dd>
+              </>
+            )}
+            {activeAcp?.command && (
+              <>
+                <dt>Command</dt>
+                <dd>
+                  <code>{activeAcp.command}</code>
+                </dd>
+              </>
+            )}
+          </dl>
+        )}
       </section>
 
       {finishedSubagents.length > 0 && (
@@ -341,26 +482,29 @@ export function ChatInspector({
   copyState,
   onCopyResume,
   selectedNode,
+  ancestors = [],
   onSelectItem,
   onClearSelection,
+  onJumpToItem,
   turns,
   sessionWorking = true,
   onClose,
 }) {
   const selectedItem = selectedNode?.item ?? null;
   const subagentThoughtTails = view?.subagentThoughtTails;
-  const heading =
-    selectedItem?.kind === 'tool'
+  const showSubagentDetail = selectedNode && isSubagentNode(selectedNode, subagentThoughtTails);
+  const heading = showSubagentDetail
+    ? 'Subagent details'
+    : selectedItem?.kind === 'tool'
       ? 'Tool details'
-      : selectedItem?.kind === 'subagent'
-        ? 'Subagent details'
-        : 'Session overview';
+      : 'Session overview';
 
   return (
     <aside
       className="chat-inspector"
       aria-label="Session inspector"
       data-testid="chat-inspector"
+      data-open={open ? 'true' : undefined}
       hidden={!open}
     >
       <header className="chat-inspector-head">
@@ -380,17 +524,49 @@ export function ChatInspector({
           </Button>
         </div>
       </header>
-      {selectedItem?.kind === 'tool' ? (
-        <ToolDetail
-          node={selectedNode}
-          subagentThoughtTails={subagentThoughtTails}
-          sessionWorking={sessionWorking}
-        />
-      ) : selectedItem?.kind === 'subagent' ? (
+      {selectedItem && (
+        <nav className="chat-inspector-crumbs" aria-label="Inspector breadcrumb">
+          <button type="button" className="chat-inspector-crumb" onClick={onClearSelection}>
+            Overview
+          </button>
+          {ancestors.map((crumb) => (
+            <span key={crumb.id} className="chat-inspector-crumb-pair">
+              <span className="chat-inspector-crumb-sep" aria-hidden="true">
+                /
+              </span>
+              <button
+                type="button"
+                className="chat-inspector-crumb"
+                onClick={() => onSelectItem?.(crumb.id)}
+              >
+                {crumb.label}
+              </button>
+            </span>
+          ))}
+          <span className="chat-inspector-crumb-pair">
+            <span className="chat-inspector-crumb-sep" aria-hidden="true">
+              /
+            </span>
+            <span className="chat-inspector-crumb-current">
+              {selectedItem.title || selectedItem.name || selectedItem.id}
+            </span>
+          </span>
+        </nav>
+      )}
+      {showSubagentDetail ? (
         <SubagentDetail
           node={selectedNode}
           subagentThoughtTails={subagentThoughtTails}
           sessionWorking={sessionWorking}
+          onSelectItem={onSelectItem}
+          onJumpToItem={onJumpToItem}
+        />
+      ) : selectedItem?.kind === 'tool' ? (
+        <ToolDetail
+          node={selectedNode}
+          subagentThoughtTails={subagentThoughtTails}
+          sessionWorking={sessionWorking}
+          onJumpToItem={onJumpToItem}
         />
       ) : (
         <SessionOverview

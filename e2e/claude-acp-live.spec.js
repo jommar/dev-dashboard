@@ -366,6 +366,9 @@ test('live built UI + real ACP backend: interactive permissions, slash commands,
     await expect(subTree).toHaveJSProperty('open', false);
     await subTree.locator('> summary').click();
     await expect(subTree).toHaveJSProperty('open', true);
+    const doneGroup = subTree.getByTestId('chat-subagent-done-tool-parent-1');
+    await expect(doneGroup).toHaveJSProperty('open', false);
+    await doneGroup.locator('> summary').click();
     await expect(subTree.getByTestId('chat-tool-tool-child-1')).toBeVisible();
     await expect(subTree).toContainText('Subagent working...');
     const childTree = page.getByTestId('chat-subagent-tree-child-ses-99');
@@ -385,6 +388,9 @@ test('live built UI + real ACP backend: interactive permissions, slash commands,
     const reloadedSubTree = page.getByTestId('chat-subagent-tree-tool-parent-1');
     await expect(reloadedSubTree).toHaveJSProperty('open', false);
     await reloadedSubTree.locator('> summary').click();
+    const reloadedDone = reloadedSubTree.getByTestId('chat-subagent-done-tool-parent-1');
+    await expect(reloadedDone).toHaveJSProperty('open', false);
+    await reloadedDone.locator('> summary').click();
     await expect(page.getByTestId('chat-tool-tool-child-1')).toBeVisible();
 
     // 4. Slash-command autocomplete works on the resumed session and submits cleanly.

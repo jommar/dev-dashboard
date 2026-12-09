@@ -1830,8 +1830,8 @@ test('inline collapsible subagent tree renders nested live items, toggles collap
   await expect(subTree).toHaveJSProperty('open', false);
   await subTree.locator('> summary').click();
   await expect(subTree).toHaveJSProperty('open', true);
-  await expect(subTree.getByTestId('chat-tool-toolu_read_1')).toBeVisible();
   const nested = subTree.getByTestId('chat-subagent-tree-toolu_read_1');
+  await expect(nested).toBeVisible();
   await expect(nested).toHaveJSProperty('open', false);
   await nested.locator('> summary').click();
   await expect(subTree.getByTestId('chat-tool-toolu_grep_1')).toBeVisible();
@@ -1870,6 +1870,10 @@ test('inline collapsible subagent tree renders nested live items, toggles collap
   const reloadedTree = page.getByTestId('chat-subagent-tree-toolu_agent_1');
   await expect(reloadedTree).toHaveJSProperty('open', false);
   await reloadedTree.locator('> summary').click();
+  const reloadedDone = reloadedTree.getByTestId('chat-subagent-done-toolu_agent_1');
+  await expect(reloadedDone).toHaveJSProperty('open', false);
+  await reloadedDone.locator('> summary').click();
+  await expect(reloadedTree.getByTestId('chat-message-sub_a1')).toBeVisible();
   await expect(reloadedTree.getByTestId('chat-message-sub_a1')).toContainText('src/auth.js');
 });
 
@@ -2333,16 +2337,14 @@ test('background subagent stays running with live elapsed duration while a child
 
   const treeNode = page.getByTestId('chat-tree-node-toolu_bg_agent_1');
   await expect(treeNode).toBeVisible();
-
-  const parentChip = page.getByTestId('chat-tool-toolu_bg_agent_1');
-  await expect(parentChip).toHaveAttribute('data-status', 'running');
-  await expect(parentChip.locator('> summary')).not.toContainText(/\bdone\b/i);
-  await expect(parentChip.locator('> summary')).not.toContainText(/\b7s\b/);
+  await expect(page.getByTestId('chat-tool-toolu_bg_agent_1')).toHaveCount(0);
 
   const subTree = treeNode.getByTestId('chat-subagent-tree-toolu_bg_agent_1');
+  await expect(subTree).toHaveAttribute('data-status', 'running');
   const summary = subTree.locator('> summary');
   await expect(summary.locator('[data-status]')).toHaveAttribute('data-status', 'running');
   await expect(summary).not.toContainText(/\bdone\b/i);
+  await expect(summary).not.toContainText(/\b7s\b/);
 
   const elapsed = summary.getByTestId('chat-subagent-elapsed');
   await expect(elapsed).toBeVisible();
@@ -2351,4 +2353,109 @@ test('background subagent stays running with live elapsed duration while a child
   expect(elapsedSeconds, 'subagent elapsed reflects live runtime, not 7s').toBeGreaterThanOrEqual(
     25,
   );
+});
+
+test('subagent completed steps stay collapsed after finishing and inspector lists running and finished subagents', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const parentTool = {
+    id: 'toolu_agent_done',
+    kind: 'tool',
+    name: 'Agent',
+    title: 'Run backend checks',
+    input: '{}',
+    result: null,
+    truncated: false,
+  };
+  const step1 = {
+    id: 'toolu_step_1',
+    kind: 'tool',
+    name: 'Read',
+    input: '{}',
+    result: { text: 'ok', isError: false },
+    truncated: false,
+    parentId: 'toolu_agent_done',
+  };
+  const step2 = {
+    id: 'toolu_step_2',
+    kind: 'tool',
+    name: 'Grep',
+    input: '{}',
+    result: { text: 'ok', isError: false },
+    truncated: false,
+    parentId: 'toolu_agent_done',
+  };
+  const step3 = {
+    id: 'toolu_step_3',
+    kind: 'tool',
+    name: 'Bash',
+    input: '{}',
+    result: null,
+    truncated: false,
+    parentId: 'toolu_agent_done',
+  };
+
+  await page.goto(`/#/chat?session=${SESSION}`);
+  await chatSay(
+    page,
+    SESSION,
+    'hello',
+    hello({ state: 'working', live: true, items: [USER, parentTool, step1, step2, step3] }),
+  );
+
+  const inspector = page.getByTestId('chat-inspector');
+  await expect(inspector).toBeVisible();
+  const runningSection = inspector.getByTestId('chat-inspector-running-subagents');
+  await expect(runningSection).toBeVisible();
+  await expect(
+    runningSection.getByTestId('chat-inspector-subagent-toolu_agent_done'),
+  ).toContainText('Run backend checks');
+  await expect(
+    runningSection.getByTestId('chat-inspector-subagent-toolu_agent_done'),
+  ).toContainText('Working');
+  await expect(inspector.getByTestId('chat-inspector-subagents')).toHaveCount(0);
+
+  const subTree = page.getByTestId('chat-subagent-tree-toolu_agent_done');
+  await subTree.locator('> summary').click();
+  await expect(subTree).toHaveJSProperty('open', true);
+
+  const doneGroup = subTree.getByTestId('chat-subagent-done-toolu_agent_done');
+  await expect(doneGroup).toHaveJSProperty('open', false);
+  await expect(doneGroup.locator('> summary')).toHaveText('2 completed steps');
+  await expect(subTree.getByTestId('chat-tool-toolu_step_3')).toBeVisible();
+
+  await chatSay(page, SESSION, 'item', {
+    item: { ...step3, result: { text: 'passed', isError: false } },
+  });
+  await chatSay(page, SESSION, 'item', {
+    item: { ...parentTool, result: { text: 'Done', isError: false } },
+  });
+  await chatSay(page, SESSION, 'state', { state: 'idle' });
+
+  await expect(doneGroup).toHaveJSProperty('open', false);
+  await expect(doneGroup.locator('> summary')).toHaveText('3 completed steps');
+  await expect(subTree.getByTestId('chat-tool-toolu_step_3')).not.toBeVisible();
+
+  await expect(inspector.getByTestId('chat-inspector-running-subagents')).toHaveCount(0);
+  const finishedSection = inspector.getByTestId('chat-inspector-subagents');
+  await expect(finishedSection).toBeVisible();
+  await expect(
+    finishedSection.getByTestId('chat-inspector-subagent-toolu_agent_done'),
+  ).toContainText('Run backend checks');
+  await expect(
+    finishedSection.getByTestId('chat-inspector-subagent-toolu_agent_done'),
+  ).toContainText('done');
+
+  // Clicking a tool-backed subagent in Inspector opens Subagent details with clickable steps.
+  await finishedSection.getByTestId('chat-inspector-subagent-toolu_agent_done').click();
+  await expect(inspector).toContainText('Subagent details');
+  await expect(inspector.getByTestId('chat-inspector-step-toolu_step_1')).toBeVisible();
+  await inspector.getByTestId('chat-inspector-step-toolu_step_1').click();
+  await expect(inspector).toContainText('Tool details');
+
+  await doneGroup.locator('> summary').click();
+  await expect(doneGroup).toHaveJSProperty('open', true);
+  await expect(subTree.getByTestId('chat-tool-toolu_step_1')).toBeVisible();
+  await expect(subTree.getByTestId('chat-tool-toolu_step_3')).toBeVisible();
 });
