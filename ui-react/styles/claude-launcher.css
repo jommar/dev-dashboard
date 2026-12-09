@@ -63,7 +63,7 @@
    summary, state pill), the workflow strip, the reasons for anything that is off, the independent
    Groom action, then the questions. */
 .claude-dialog {
-  width: min(640px, 94vw);
+  width: min(700px, 94vw);
   max-height: 90vh;
   max-height: 90dvh;
   padding: 0;
@@ -107,18 +107,22 @@
   padding: 1px var(--s2);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
+  background: var(--bg);
   color: var(--muted);
   font-family: var(--mono);
   font-size: var(--fs-xs);
   letter-spacing: 0.02em;
+  vertical-align: 1px;
   white-space: nowrap;
 }
 
 /* The tokens the ticket's sessions have used, beside the state pill. */
 .claude-dialog-usage {
   flex: none;
+  align-self: center;
   color: var(--muted);
   font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
@@ -191,8 +195,11 @@
   margin-right: auto;
 }
 .claude-dialog-foot-status {
-  flex: 1 1 14rem;
+  flex: 1 1 auto;
   min-width: 0;
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
 }
 
 /* ---- Workflow strip -------------------------------------------------------
@@ -214,8 +221,17 @@
   align-items: stretch;
   gap: var(--s2);
   min-width: 0;
-  padding-top: var(--s3);
+  padding: var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--panel2) 45%, transparent);
   color: var(--muted);
+  overflow: hidden;
+}
+.claude-step[data-status='ready'],
+.claude-step[data-status='running'] {
+  border-color: color-mix(in srgb, var(--support) 38%, var(--border));
+  background: color-mix(in srgb, var(--support) 6%, var(--panel2));
 }
 .claude-step::before {
   content: '';
@@ -292,27 +308,45 @@
 .btn.subtle.claude-resend:disabled {
   color: var(--muted);
 }
-/* The session chip reads as a link under its step's button, not as another button. */
+/* The session chip reads as a quiet secondary action under its step's button. */
 .btn.subtle.claude-chip {
   gap: var(--s1);
-  min-height: 28px;
-  padding: 2px 0;
+  min-height: 26px;
+  padding: 2px var(--s2);
+  border-radius: var(--radius-sm);
+  color: var(--muted);
   font-size: var(--fs-xs);
 }
 .btn.subtle.claude-chip:hover {
-  color: var(--support);
+  background: color-mix(in srgb, var(--panel2) 85%, transparent);
+  color: var(--strong);
 }
 .claude-chip svg {
   flex: none;
+  color: var(--muted);
 }
-/* The session and copy-prompt chips stack under a step's button, and share row 2 on a phone. */
+.btn.subtle.claude-chip:hover svg {
+  color: var(--support);
+}
+/* The session and copy-prompt chips stack cleanly under a step's button, anchored evenly across columns. */
 .claude-step-links {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: stretch;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  margin-top: auto;
+  padding-top: var(--s2);
+  border-top: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+}
+.claude-step-links .btn.subtle.claude-chip {
+  justify-content: flex-start;
+  width: 100%;
 }
 .btn.subtle.claude-copy-icon {
   min-width: 28px;
+  padding: 2px;
 }
 @media (hover: none) {
   .btn.subtle.claude-chip {
@@ -376,25 +410,41 @@
   }
 }
 
-/* Groom ticket: independent of the workflow, so it is set apart under a hairline. */
+/* Groom ticket: independent of the workflow, structured rows under a hairline. */
 .claude-groom {
   display: flex;
   flex-direction: column;
-  gap: var(--s1);
+  gap: var(--s2);
   padding-top: var(--s3);
   border-top: 1px solid var(--border);
 }
 .claude-groom-main {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--s1) var(--s3);
+  flex-direction: column;
+  gap: var(--s2);
 }
 .claude-independent-cell {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s1) var(--s2);
+  min-width: 0;
+  padding: var(--s1) var(--s2);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--panel2) 40%, transparent);
+}
+.claude-independent-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s1);
+}
+.claude-independent-meta {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--s1) var(--s2);
+  min-width: 0;
 }
 .claude-independent-tip {
   display: inline-flex;
@@ -457,6 +507,7 @@
   .claude-dialog-foot-status {
     flex-basis: 100%;
     order: -1;
+    text-align: left;
   }
 }
 
@@ -884,11 +935,15 @@
   color: var(--text);
 }
 
-/* Use in Services: the button and its hint, then the line saying what happened. */
+/* Use in Services: quiet green-tinted callout once implementation is done. */
 .claude-use-in-services {
   display: flex;
   flex-direction: column;
   gap: var(--s1);
+  padding: var(--s2) var(--s3);
+  border: 1px solid color-mix(in srgb, var(--green) 28%, var(--border));
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--green) 6%, var(--panel2));
 }
 .claude-use-in-services .claude-note:empty {
   margin-top: calc(var(--s1) * -1);
@@ -911,24 +966,48 @@
   flex-direction: column;
   gap: var(--s2);
   min-width: 0;
-  padding-bottom: var(--s3);
-  border-bottom: 1px solid var(--border);
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--panel2) 45%, transparent);
 }
 .claude-step-acp {
   display: inline-flex;
   align-items: center;
-  padding: 0 var(--s2);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-pill);
+  gap: 5px;
+  max-width: 100%;
+  min-height: 26px;
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--panel2) 75%, transparent);
+  color: var(--text);
+  font-size: var(--fs-xs);
+  line-height: 1.3;
+  text-decoration: none;
+  transition:
+    background-color 120ms var(--ease-out),
+    border-color 120ms var(--ease-out),
+    color 120ms var(--ease-out);
+}
+.claude-step-acp svg {
+  flex: none;
+  color: var(--support);
+}
+.claude-step-acp-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.claude-step-acp-id {
   color: var(--muted);
   font-family: var(--mono);
-  font-size: var(--fs-xs);
-  text-decoration: none;
-  overflow-wrap: anywhere;
 }
 a.claude-step-acp:hover {
-  border-color: var(--accent);
-  color: var(--fg);
+  border-color: var(--support);
+  background: color-mix(in srgb, var(--support) 12%, var(--panel2));
+  color: var(--strong);
 }
 .claude-acp {
   display: flex;
@@ -979,20 +1058,29 @@ a.claude-step-acp:hover {
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
-  padding: 6px var(--s2);
-  border: 1px solid var(--border-strong);
+  padding: 5px var(--s2);
+  border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--bg);
   color: var(--text);
   font: inherit;
   transition: border-color 120ms var(--ease-out);
 }
+.claude-acp-select,
+.claude-acp-command {
+  height: 32px;
+}
+.claude-acp-select:hover,
+.claude-acp-command:hover,
+.claude-acp-prompt:hover {
+  border-color: var(--border-strong);
+}
 .claude-acp-command {
   font-family: var(--mono);
   font-size: var(--fs-xs);
 }
 .claude-acp-prompt {
-  min-height: calc(3lh + 14px);
+  min-height: calc(2lh + 14px);
   max-height: calc(10lh + 14px);
   field-sizing: content;
   overflow-y: auto;

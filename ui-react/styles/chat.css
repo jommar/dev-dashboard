@@ -196,6 +196,10 @@
     inset 3px 0 0 var(--amber),
     inset 0 0 0 1px color-mix(in srgb, var(--amber) 55%, var(--border));
 }
+.chat-list-item[data-state='working']:not([aria-current='page']) .chat-list-meta,
+.chat-list-item[data-pending-permissions]:not([aria-current='page']) .chat-list-meta {
+  display: none;
+}
 .chat-list-item:focus-visible {
   outline: 2px solid var(--support);
   outline-offset: 2px;
@@ -1993,7 +1997,7 @@
 }
 .chat-subagent-dialog-body {
   display: flex;
-  flex: 1 1 0;
+  flex: 1 1 auto;
   flex-direction: column;
   gap: var(--s2);
   min-height: 0;

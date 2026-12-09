@@ -2434,6 +2434,8 @@ test('subagent completed steps stay collapsed after finishing and inspector list
   await expect(subDialog).toBeVisible();
   await expect(subDialog).toContainText('Run backend checks');
   await expect(subDialog).toContainText('2 completed steps');
+  const subDialogBox = await subDialog.boundingBox();
+  expect(subDialogBox.height, 'subagent dialog body does not collapse to 0px').toBeGreaterThan(120);
   await subDialog.getByTestId('chat-subagent-dialog-close').click();
   await expect(subDialog).toHaveCount(0);
 

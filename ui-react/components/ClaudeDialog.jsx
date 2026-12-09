@@ -209,24 +209,46 @@ function AcpStepBadge({ acpSessions, acpMeta, phase, onClose }) {
   const meta = typeof session === 'object' ? session : acpMeta?.[phase];
   const label = meta?.label || meta?.agent;
   const id = typeof session === 'string' ? session : session.sessionId;
-  const text = [label, id ? id.slice(0, 8) : ''].filter(Boolean).join(' · ');
-  if (!text) return null;
+  const shortId = id ? id.slice(0, 8) : '';
+  if (!label && !shortId) return null;
+  const icon = (
+    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+      <path
+        d="M3 3.5h10a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H6.5L3.5 14v-2.5H3a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1z"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+  const content = (
+    <>
+      {icon}
+      <span className="claude-step-acp-text">
+        {label}
+        {label && shortId ? ' · ' : ''}
+        {shortId && <span className="claude-step-acp-id">{shortId}</span>}
+      </span>
+    </>
+  );
   if (id) {
     return (
-      <a
-        className="claude-step-acp"
-        href={chatHref(id)}
-        onClick={onClose}
-        title="Open live ACP chat"
-        data-testid={`claude-step-acp-${phase}`}
-      >
-        {text}
-      </a>
+      <DashboardTooltip title="Open live ACP chat">
+        <a
+          className="claude-step-acp"
+          href={chatHref(id)}
+          onClick={onClose}
+          data-testid={`claude-step-acp-${phase}`}
+        >
+          {content}
+        </a>
+      </DashboardTooltip>
     );
   }
   return (
     <span className="claude-step-acp" data-testid={`claude-step-acp-${phase}`}>
-      {text}
+      {content}
     </span>
   );
 }
@@ -254,35 +276,46 @@ function IndependentAction({
   onPromptError,
 }) {
   return (
-    <span className="claude-independent-cell">
-      <DashboardTooltip title={note} describeChild>
-        <span className="claude-independent-tip">
-          <Button
-            className="subtle claude-groom-run"
-            data-testid={testId}
-            aria-describedby={noteId}
-            disabled={disabled}
-            onClick={onRun}
-          >
-            {label}
-          </Button>
+    <div className="claude-independent-cell">
+      <span className="claude-independent-primary">
+        <DashboardTooltip title={note} describeChild>
+          <span className="claude-independent-tip">
+            <Button
+              className="subtle claude-groom-run"
+              data-testid={testId}
+              aria-describedby={noteId}
+              disabled={disabled}
+              onClick={onRun}
+            >
+              {label}
+            </Button>
+          </span>
+        </DashboardTooltip>
+        {promptName && (
+          <CopyPromptButton
+            variant="icon"
+            ticketKey={ticketKey}
+            name={promptName}
+            testId={copyTestId}
+            label={`Copy ${label.toLowerCase()} prompt`}
+            onCopied={onPromptCopied}
+            onCopyFailed={onPromptCopyFailed}
+            onError={onPromptError}
+          />
+        )}
+      </span>
+      {(hasSession || acpSessions?.[phase]) && (
+        <span className="claude-independent-meta">
+          {hasSession && <SessionChip phase={phase} onGoTo={onGoTo} />}
+          <AcpStepBadge
+            acpSessions={acpSessions}
+            acpMeta={acpMeta}
+            phase={phase}
+            onClose={onClose}
+          />
         </span>
-      </DashboardTooltip>
-      {promptName && (
-        <CopyPromptButton
-          variant="icon"
-          ticketKey={ticketKey}
-          name={promptName}
-          testId={copyTestId}
-          label={`Copy ${label.toLowerCase()} prompt`}
-          onCopied={onPromptCopied}
-          onCopyFailed={onPromptCopyFailed}
-          onError={onPromptError}
-        />
       )}
-      {hasSession && <SessionChip phase={phase} onGoTo={onGoTo} />}
-      <AcpStepBadge acpSessions={acpSessions} acpMeta={acpMeta} phase={phase} onClose={onClose} />
-    </span>
+    </div>
   );
 }
 
@@ -818,10 +851,10 @@ export function ClaudeDialog({
               {/* The independent actions are not steps: each works on any ticket, on its own. One row of
                   buttons (each with its session chip), then what each does and what it left. */}
               <section className="claude-groom" aria-labelledby={`${hintId}-groom`}>
+                <span className="claude-groom-title" id={`${hintId}-groom`}>
+                  Independent
+                </span>
                 <div className="claude-groom-main">
-                  <span className="claude-groom-title" id={`${hintId}-groom`}>
-                    Independent
-                  </span>
                   <IndependentAction
                     label="Groom ticket"
                     note={INDEPENDENT_NOTES.groom.text}

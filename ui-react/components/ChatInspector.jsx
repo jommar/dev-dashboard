@@ -455,11 +455,48 @@ function SessionOverview({
 
       {view.goTo?.command && (
         <section className="chat-inspector-section">
-          <h4 className="chat-inspector-label">CLI Resume</h4>
+          <div className="chat-inspector-section-head">
+            <h4 className="chat-inspector-label">CLI Resume</h4>
+            <Button
+              className="subtle chat-inspector-copy chat-inspector-copy-icon"
+              aria-label={copyState || 'Copy resume command'}
+              onClick={onCopyResume}
+            >
+              {copyState === 'Copied' ? (
+                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                  <path
+                    d="M3.5 8.5l3 3 6-6.5"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              ) : (
+                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                  <rect
+                    x="5.5"
+                    y="5.5"
+                    width="8"
+                    height="8"
+                    rx="1.5"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.4"
+                  />
+                  <path
+                    d="M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.4"
+                  />
+                </svg>
+              )}
+              <span className="sr-only">{copyState || 'Copy resume'}</span>
+            </Button>
+          </div>
           <code className="chat-inspector-cmd">{view.goTo.command}</code>
-          <Button className="subtle chat-inspector-copy" onClick={onCopyResume}>
-            {copyState || 'Copy resume'}
-          </Button>
         </section>
       )}
     </div>
