@@ -608,6 +608,87 @@ function turnSummaryParts(turn) {
   return parts;
 }
 
+function TurnSteps({
+  turn,
+  summary,
+  selectedId,
+  onInspect,
+  subagentThoughtTails,
+  sessionWorking,
+  assistantLabel,
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const completed = [];
+  const active = [];
+  let failedCompleted = 0;
+  for (const step of turn.steps) {
+    if (isBranchActive(step, subagentThoughtTails, sessionWorking)) {
+      active.push(step);
+    } else {
+      completed.push(step);
+      if (effectiveNodeStatus(step, subagentThoughtTails, sessionWorking) === 'failed') {
+        failedCompleted += 1;
+      }
+    }
+  }
+
+  const hasActive = active.length > 0;
+  const isOpen = hasActive || expanded;
+  const summaryLabel = summary.length > 0 ? summary.join(' · ') : `${turn.steps.length} steps`;
+
+  const renderStep = (step) => (
+    <TranscriptNode
+      key={step.item.id}
+      node={step}
+      selectedId={selectedId}
+      onInspect={onInspect}
+      subagentThoughtTails={subagentThoughtTails}
+      sessionWorking={sessionWorking}
+      assistantLabel={assistantLabel}
+    />
+  );
+
+  return (
+    <details
+      className="chat-turn-steps"
+      open={isOpen}
+      data-failed={failedCompleted > 0 ? 'true' : undefined}
+      data-testid={`chat-steps-${turn.id}`}
+      onToggle={(event) => {
+        if (!hasActive) setExpanded(event.currentTarget.open);
+      }}
+    >
+      <summary className="chat-turn-summary">{summaryLabel}</summary>
+      <div className="chat-turn-steps-body">
+        {hasActive ? (
+          <>
+            {completed.length > 0 && (
+              <details
+                className="chat-subagent-done"
+                data-failed={failedCompleted > 0 ? 'true' : undefined}
+                data-testid={`chat-steps-done-${turn.id}`}
+              >
+                <summary className="chat-subagent-done-summary">
+                  <span>
+                    {completed.length} completed {completed.length === 1 ? 'step' : 'steps'}
+                  </span>
+                  {failedCompleted > 0 && (
+                    <span className="chat-subagent-done-failed"> · {failedCompleted} failed</span>
+                  )}
+                </summary>
+                <div className="chat-subagent-done-list">{completed.map(renderStep)}</div>
+              </details>
+            )}
+            {active.map(renderStep)}
+          </>
+        ) : (
+          completed.map(renderStep)
+        )}
+      </div>
+    </details>
+  );
+}
+
 export function ChatLog({
   items,
   tail,
@@ -676,24 +757,15 @@ export function ChatLog({
                 <ChatMessage item={turn.userNode.item} assistantLabel={assistantLabel} />
               )}
               {turn.steps.length > 0 && (
-                <details className="chat-turn-steps" open>
-                  <summary className="chat-turn-summary">
-                    {summary.length > 0 ? summary.join(' · ') : `${turn.steps.length} steps`}
-                  </summary>
-                  <div className="chat-turn-steps-body">
-                    {turn.steps.map((step) => (
-                      <TranscriptNode
-                        key={step.item.id}
-                        node={step}
-                        selectedId={selectedId}
-                        onInspect={onInspect}
-                        subagentThoughtTails={subagentThoughtTails}
-                        sessionWorking={sessionWorking}
-                        assistantLabel={assistantLabel}
-                      />
-                    ))}
-                  </div>
-                </details>
+                <TurnSteps
+                  turn={turn}
+                  summary={summary}
+                  selectedId={selectedId}
+                  onInspect={onInspect}
+                  subagentThoughtTails={subagentThoughtTails}
+                  sessionWorking={sessionWorking}
+                  assistantLabel={assistantLabel}
+                />
               )}
               {isLast && thoughtTail && <ChatThoughtTail text={thoughtTail} />}
               {turn.assistantNodes.map((node) => (
