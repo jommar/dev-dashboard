@@ -283,6 +283,7 @@ function tallyTurnNode(node, turn) {
   if (node.item.kind === 'tool') {
     turn.toolCount += 1;
     if (node.item.result?.isError) turn.failedToolCount += 1;
+    if (node.children?.length > 0 || node.tail) turn.subagentCount += 1;
   } else if (node.item.kind === 'subagent') {
     turn.subagentCount += 1;
   }

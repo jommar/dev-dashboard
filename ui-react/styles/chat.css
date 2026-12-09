@@ -200,6 +200,29 @@
   outline: 2px solid var(--support);
   outline-offset: 2px;
 }
+.chat-list-title-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  min-width: 0;
+}
+.chat-list-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.chat-list-dot[data-state='working'] {
+  background: var(--support);
+}
+.chat-list-dot[data-state='done'],
+.chat-list-dot[data-state='completed'] {
+  background: var(--green);
+}
+.chat-list-dot[data-state='failed'] {
+  background: var(--red);
+}
 .chat-list-title {
   overflow: hidden;
   color: var(--strong);
@@ -352,10 +375,13 @@
   content: '';
 }
 .chat-connection-health[data-health='healthy'] {
+  padding: 2px;
   background: transparent;
-  color: var(--muted);
+  color: var(--green);
 }
 .chat-connection-health[data-health='healthy']::before {
+  width: 8px;
+  height: 8px;
   background: var(--green);
 }
 .chat-head-elapsed {
@@ -913,6 +939,52 @@
   background: color-mix(in srgb, var(--bg) 80%, transparent);
   color: var(--muted);
   font-size: var(--fs-xs);
+}
+.chat-tool-kind-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  color: var(--muted);
+}
+.chat-tool-kind-icon[data-kind='execute'] {
+  color: var(--amber);
+}
+.chat-tool-kind-icon[data-kind='edit'] {
+  color: var(--accent);
+}
+.chat-tool-kind-icon[data-kind='read'],
+.chat-tool-kind-icon[data-kind='search'],
+.chat-tool-kind-icon[data-kind='fetch'] {
+  color: var(--support);
+}
+.chat-tool-kind-icon[data-kind='think'] {
+  color: var(--support);
+}
+.chat-status-icon,
+.chat-tool-status,
+.chat-subagent-status,
+.chat-inspector-step-status {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+}
+.chat-tool-status {
+  margin-left: auto;
+  color: var(--muted);
+}
+.chat-subagent-status[data-status='running'] {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--support) 16%, transparent);
+  color: var(--support);
 }
 .chat-tool-name {
   min-width: 0;
@@ -1690,10 +1762,13 @@
   font-size: var(--fs-xs);
 }
 .chat-inspector-stat-val {
+  overflow: hidden;
   color: var(--strong);
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
   font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .chat-inspector-stat-err {
   color: var(--red);

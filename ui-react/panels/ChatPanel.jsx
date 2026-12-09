@@ -588,7 +588,11 @@ function ChatConversation({
             data-testid="chat-connection-health"
             data-health={connHealth.health}
           >
-            {connHealth.label}
+            {connHealth.health === 'healthy' ? (
+              <span className="sr-only">{connHealth.label}</span>
+            ) : (
+              connHealth.label
+            )}
           </span>
           {cost && (
             <span className="chat-meta" data-testid="chat-cost">

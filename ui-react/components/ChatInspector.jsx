@@ -7,6 +7,8 @@ import {
   formatLocation,
   isSubagentNode,
   LiveElapsed,
+  StatusIcon,
+  ToolKindIcon,
 } from './ChatTranscript.jsx';
 import { tokensLabel } from '../../ui/format-tokens.js';
 
@@ -67,10 +69,7 @@ function ToolDetail({ node, subagentThoughtTails, sessionWorking, onJumpToItem }
       <div className="chat-inspector-card">
         <div className="chat-inspector-title-row">
           <strong className="chat-inspector-name">{item.name}</strong>
-          <span className="chat-subagent-status" data-status={status}>
-            {status === 'running' && <span className="chat-subagent-dot" aria-hidden="true" />}
-            {status === 'running' ? 'Working' : status}
-          </span>
+          <StatusIcon status={status} className="chat-subagent-status" />
         </div>
         <div className="chat-inspector-tags">
           {item.toolName && item.toolName !== item.name && (
@@ -139,10 +138,7 @@ function SubagentDetail({
       <div className="chat-inspector-card">
         <div className="chat-inspector-title-row">
           <strong className="chat-inspector-name">{displayName}</strong>
-          <span className="chat-subagent-status" data-status={status}>
-            {status === 'running' && <span className="chat-subagent-dot" aria-hidden="true" />}
-            {status === 'running' ? 'Working' : status}
-          </span>
+          <StatusIcon status={status} className="chat-subagent-status" />
         </div>
         {subtitle && <p className="chat-inspector-subtitle">{subtitle}</p>}
         <div className="chat-inspector-tags">
@@ -205,9 +201,11 @@ function SubagentDetail({
                       data-testid={`chat-inspector-step-${child.item.id}`}
                       onClick={() => onSelectItem(child.item.id)}
                     >
-                      <span className="chat-inspector-step-kind">
-                        {child.item.toolKind || child.item.kind}
-                      </span>
+                      {child.item.toolKind ? (
+                        <ToolKindIcon kind={child.item.toolKind} />
+                      ) : (
+                        <span className="chat-inspector-step-kind">{child.item.kind}</span>
+                      )}
                       <span className="chat-inspector-step-name">{childLabel}</span>
                       <LiveElapsed
                         className="chat-inspector-step-elapsed"
@@ -215,9 +213,7 @@ function SubagentDetail({
                         endedAt={childTiming.endedAt}
                         live={childTiming.active}
                       />
-                      <span className="chat-inspector-step-status" data-status={childStatus}>
-                        {childStatus === 'running' ? '●' : childStatus === 'failed' ? '!' : '✓'}
-                      </span>
+                      <StatusIcon status={childStatus} className="chat-inspector-step-status" />
                     </button>
                   ) : (
                     <div className="chat-inspector-step" data-status={childStatus}>
@@ -301,10 +297,7 @@ function SubagentRow({ node, status, timing, activeTask, onSelectItem }) {
       >
         <span className="chat-inspector-subagent-head">
           <span className="chat-inspector-subagent-name">{label}</span>
-          <span className="chat-subagent-status" data-status={status}>
-            {status === 'running' && <span className="chat-subagent-dot" aria-hidden="true" />}
-            {status === 'running' ? 'Working' : status}
-          </span>
+          <StatusIcon status={status} className="chat-subagent-status" />
         </span>
         {activeTask && <span className="chat-inspector-subagent-task">{activeTask}</span>}
         <span className="chat-inspector-subagent-meta">

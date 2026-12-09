@@ -27,7 +27,10 @@ const SessionItem = memo(function SessionItem({ chat, current }) {
         data-pending-permissions={pendingCount > 0 ? String(pendingCount) : undefined}
         aria-current={current ? 'page' : undefined}
       >
-        <span className="chat-list-title">{chat.title}</span>
+        <span className="chat-list-title-row">
+          <span className="chat-list-dot" data-state={chat.state} aria-hidden="true" />
+          <span className="chat-list-title">{chat.title}</span>
+        </span>
         {(running || pendingCount > 0) && (
           <span className="chat-list-badges">
             {running && (

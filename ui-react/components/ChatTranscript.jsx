@@ -109,6 +109,73 @@ export function branchTiming(node, subagentThoughtTails, sessionWorking = true) 
   return { active, startedAt: startAt, endedAt: active ? null : endAt };
 }
 
+export function StatusIcon({ status, className = 'chat-status-icon' }) {
+  const normalized = status || 'done';
+  const label = normalized === 'running' ? 'Working' : normalized;
+  return (
+    <span className={className} data-status={normalized}>
+      {normalized === 'running' ? (
+        <span className="chat-subagent-dot" aria-hidden="true" />
+      ) : normalized === 'failed' || normalized === 'cancelled' || normalized === 'disconnected' ? (
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+          <path
+            d="M4.5 4.5l7 7m0-7l-7 7"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+          />
+        </svg>
+      ) : (
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+          <path
+            d="M3.5 8.5l3 3 6-6.5"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      )}
+      <span className="sr-only">{label}</span>
+    </span>
+  );
+}
+
+const TOOL_KIND_PATHS = {
+  execute: 'M3.5 4.5l3.5 3.5-3.5 3.5M8.5 11.5h4',
+  edit: 'M10.8 3.2l2 2L6 12H4v-2l6.8-6.8z',
+  read: 'M4.5 2.5h5l2.5 2.5v8.5h-7.5zM9.5 2.5v2.5H12',
+  search: 'M7 11.5a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9zm3.5-1l2.8 2.8',
+  think:
+    'M8 2.5v2m0 7v2M2.5 8h2m7 0h2M4.2 4.2l1.4 1.4m4.8 4.8l1.4 1.4m0-7.6l-1.4 1.4m-4.8 4.8l-1.4 1.4',
+  fetch:
+    'M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11zM2.8 8h10.4M8 2.5c1.6 1.5 2.2 3.5 2.2 5.5S9.6 12 8 13.5C6.4 12 5.8 10 5.8 8S6.4 4 8 2.5z',
+};
+
+export function ToolKindIcon({ kind }) {
+  if (!kind) return null;
+  const key = String(kind).toLowerCase();
+  const d = TOOL_KIND_PATHS[key];
+  if (!d) return <span className="chat-tool-kind">{kind}</span>;
+  return (
+    <span className="chat-tool-kind-icon" data-kind={key}>
+      <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+        <path
+          d={d}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+      <span className="sr-only">{kind}</span>
+    </span>
+  );
+}
+
 export function LiveElapsed({ startedAt, endedAt, live = true, className, testId }) {
   const ticking = Boolean(live && startedAt && !endedAt);
   const [now, setNow] = useState(() => Date.now());
@@ -328,7 +395,7 @@ const ChatToolChip = memo(function ChatToolChip({
       data-testid={`chat-tool-${item.id}`}
     >
       <summary>
-        {item.toolKind && <span className="chat-tool-kind">{item.toolKind}</span>}
+        {item.toolKind && <ToolKindIcon kind={item.toolKind} />}
         <span className="chat-tool-name">{item.name}</span>
         {subtitle && <span className="chat-tool-subtitle">{subtitle}</span>}
         {locations.length > 0 && (
@@ -343,7 +410,7 @@ const ChatToolChip = memo(function ChatToolChip({
           endedAt={effEnd}
           live={status === 'running'}
         />
-        <span className="chat-tool-status">{status}</span>
+        <StatusIcon status={status} className="chat-tool-status" />
         {onInspect && (
           <button
             type="button"
@@ -474,7 +541,7 @@ function SubagentBranch({
       onToggle={(event) => setExpanded(event.currentTarget.open)}
     >
       <summary className="chat-subagent-summary">
-        {toolKind && <span className="chat-tool-kind">{toolKind}</span>}
+        {toolKind && <ToolKindIcon kind={toolKind} />}
         <span className="chat-subagent-label">{label}</span>
         {task && <span className="chat-subagent-task">{task}</span>}
         {livePreview && <span className="chat-subagent-live-preview">{livePreview}</span>}
@@ -486,10 +553,7 @@ function SubagentBranch({
           endedAt={timing.endedAt}
           live={timing.active}
         />
-        <span className="chat-subagent-status" data-status={status}>
-          {status === 'running' && <span className="chat-subagent-dot" aria-hidden="true" />}
-          {status === 'running' ? 'Working' : status}
-        </span>
+        <StatusIcon status={status} className="chat-subagent-status" />
         {onInspect && (
           <button
             type="button"
@@ -618,22 +682,45 @@ function TurnSteps({
   assistantLabel,
 }) {
   const [expanded, setExpanded] = useState(false);
-  const completed = [];
-  const active = [];
-  let failedCompleted = 0;
+
+  // Partition steps into visible items (running steps + subagent milestones) and folded runs of
+  // completed leaf tools/thoughts so subagents remain visible inline while leaf chatter stays tucked away.
+  const segments = [];
+  let leafBucket = null;
+  let hasActive = false;
+  let hasSubagent = false;
+  let failedTotal = 0;
+
+  const flushLeaves = () => {
+    if (leafBucket) {
+      segments.push(leafBucket);
+      leafBucket = null;
+    }
+  };
+
   for (const step of turn.steps) {
-    if (isBranchActive(step, subagentThoughtTails, sessionWorking)) {
-      active.push(step);
+    const active = isBranchActive(step, subagentThoughtTails, sessionWorking);
+    const subagent = isSubagentNode(step, subagentThoughtTails);
+    const failed = effectiveNodeStatus(step, subagentThoughtTails, sessionWorking) === 'failed';
+    if (active) hasActive = true;
+    if (subagent) hasSubagent = true;
+    if (failed) failedTotal += 1;
+
+    if (active || subagent) {
+      flushLeaves();
+      segments.push({ kind: 'node', node: step });
     } else {
-      completed.push(step);
-      if (effectiveNodeStatus(step, subagentThoughtTails, sessionWorking) === 'failed') {
-        failedCompleted += 1;
-      }
+      if (!leafBucket) leafBucket = { kind: 'leaves', key: step.item.id, items: [], failed: 0 };
+      leafBucket.items.push(step);
+      if (failed) leafBucket.failed += 1;
     }
   }
+  flushLeaves();
 
-  const hasActive = active.length > 0;
-  const isOpen = hasActive || expanded;
+  // Keep the turn drawer open whenever it contains an active step or any subagent milestone;
+  // collapse turns that contain only completed leaf tools/thoughts.
+  const autoOpen = hasActive || hasSubagent;
+  const isOpen = autoOpen || expanded;
   const summaryLabel = summary.length > 0 ? summary.join(' · ') : `${turn.steps.length} steps`;
 
   const renderStep = (step) => (
@@ -652,38 +739,38 @@ function TurnSteps({
     <details
       className="chat-turn-steps"
       open={isOpen}
-      data-failed={failedCompleted > 0 ? 'true' : undefined}
+      data-failed={failedTotal > 0 ? 'true' : undefined}
       data-testid={`chat-steps-${turn.id}`}
       onToggle={(event) => {
-        if (!hasActive) setExpanded(event.currentTarget.open);
+        if (!autoOpen) setExpanded(event.currentTarget.open);
       }}
     >
       <summary className="chat-turn-summary">{summaryLabel}</summary>
       <div className="chat-turn-steps-body">
-        {hasActive ? (
-          <>
-            {completed.length > 0 && (
-              <details
-                className="chat-subagent-done"
-                data-failed={failedCompleted > 0 ? 'true' : undefined}
-                data-testid={`chat-steps-done-${turn.id}`}
-              >
-                <summary className="chat-subagent-done-summary">
-                  <span>
-                    {completed.length} completed {completed.length === 1 ? 'step' : 'steps'}
-                  </span>
-                  {failedCompleted > 0 && (
-                    <span className="chat-subagent-done-failed"> · {failedCompleted} failed</span>
-                  )}
-                </summary>
-                <div className="chat-subagent-done-list">{completed.map(renderStep)}</div>
-              </details>
-            )}
-            {active.map(renderStep)}
-          </>
-        ) : (
-          completed.map(renderStep)
-        )}
+        {autoOpen
+          ? segments.map((seg) =>
+              seg.kind === 'node' ? (
+                renderStep(seg.node)
+              ) : (
+                <details
+                  key={seg.key}
+                  className="chat-subagent-done"
+                  data-failed={seg.failed > 0 ? 'true' : undefined}
+                  data-testid={`chat-steps-done-${seg.key}`}
+                >
+                  <summary className="chat-subagent-done-summary">
+                    <span>
+                      {seg.items.length} completed {seg.items.length === 1 ? 'step' : 'steps'}
+                    </span>
+                    {seg.failed > 0 && (
+                      <span className="chat-subagent-done-failed"> · {seg.failed} failed</span>
+                    )}
+                  </summary>
+                  <div className="chat-subagent-done-list">{seg.items.map(renderStep)}</div>
+                </details>
+              ),
+            )
+          : turn.steps.map(renderStep)}
       </div>
     </details>
   );

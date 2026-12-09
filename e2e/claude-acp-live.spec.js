@@ -361,9 +361,6 @@ test('live built UI + real ACP backend: interactive permissions, slash commands,
     const assistantMsg = page.getByTestId('chat-log').locator('[data-kind="assistant"]').last();
     await expect(assistantMsg).toContainText('[ux-acp] Inspect and edit config (perm=allow-1)');
 
-    const turnSteps = page.locator('[data-testid^="chat-steps-"]').first();
-    await expect(turnSteps).toHaveJSProperty('open', false);
-    await turnSteps.locator('> summary').click();
     const subTree = page.getByTestId('chat-subagent-tree-tool-parent-1');
     await expect(subTree).toBeVisible();
     await expect(subTree).toHaveJSProperty('open', false);
@@ -388,9 +385,6 @@ test('live built UI + real ACP backend: interactive permissions, slash commands,
     reloading = true;
     await page.reload();
     reloading = false;
-    const reloadedSteps = page.locator('[data-testid^="chat-steps-"]').first();
-    await expect(reloadedSteps).toHaveJSProperty('open', false);
-    await reloadedSteps.locator('> summary').click();
     const reloadedSubTree = page.getByTestId('chat-subagent-tree-tool-parent-1');
     await expect(reloadedSubTree).toHaveJSProperty('open', false);
     await reloadedSubTree.locator('> summary').click();

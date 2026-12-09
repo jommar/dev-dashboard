@@ -4,6 +4,7 @@ import {
   effectiveNodeStatus,
   isBranchActive,
   LiveElapsed,
+  StatusIcon,
   TranscriptNode,
 } from './ChatTranscript.jsx';
 import { useBackdropClose, useModalDialog } from '../hooks/useModalDialog.js';
@@ -74,10 +75,7 @@ export function ChatSubagentDialog({
       <header className="chat-subagent-dialog-head">
         <div className="chat-subagent-dialog-title-wrap">
           <h3 className="chat-subagent-dialog-title">{title}</h3>
-          <span className="chat-subagent-status" data-status={status}>
-            {status === 'running' && <span className="chat-subagent-dot" aria-hidden="true" />}
-            {status === 'running' ? 'Working' : status}
-          </span>
+          <StatusIcon status={status} className="chat-subagent-status" />
           <span className="chat-subagent-count">
             {children.length} {children.length === 1 ? 'step' : 'steps'}
           </span>

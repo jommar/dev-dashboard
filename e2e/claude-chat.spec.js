@@ -1870,9 +1870,6 @@ test('inline collapsible subagent tree renders nested live items, toggles collap
       ],
     }),
   );
-  const reloadedSteps = page.getByTestId(`chat-steps-${USER.id}`);
-  await expect(reloadedSteps).toHaveJSProperty('open', false);
-  await reloadedSteps.locator('> summary').click();
   const reloadedTree = page.getByTestId('chat-subagent-tree-toolu_agent_1');
   await expect(reloadedTree).toHaveJSProperty('open', false);
   await reloadedTree.locator('> summary').click();
@@ -2000,9 +1997,9 @@ test('tool metadata and inspector surface kind, duration, locations, I/O drill-d
     hello({ items: [USER, metaTool, agentTool, childStep, ANSWER] }),
   );
 
-  const turnSteps = page.getByTestId(`chat-steps-${USER.id}`);
-  await expect(turnSteps).toHaveJSProperty('open', false);
-  await turnSteps.locator('> summary').click();
+  const leafBucket = page.getByTestId('chat-steps-done-toolu_meta_1');
+  await expect(leafBucket).toHaveJSProperty('open', false);
+  await leafBucket.locator('> summary').click();
 
   const chip = page.getByTestId('chat-tool-toolu_meta_1');
   await expect(chip).toContainText(/edit/i);
@@ -2461,9 +2458,9 @@ test('subagent completed steps stay collapsed after finishing and inspector list
   await expect(doneGroup.locator('> summary')).toHaveText('3 completed steps');
   await expect(subTree.getByTestId('chat-tool-toolu_step_3')).not.toBeVisible();
 
-  // Top-level turn steps also collapse once all steps finish (Option A).
+  // Turns with subagents stay open so subagents remain visible inline in chat.
   const turnSteps = page.getByTestId(`chat-steps-${USER.id}`);
-  await expect(turnSteps).toHaveJSProperty('open', false);
+  await expect(turnSteps).toHaveJSProperty('open', true);
 
   await expect(inspector.getByTestId('chat-inspector-running-subagents')).toHaveCount(0);
   await expect(page.getByTestId('chat-active-subagents-pill')).toHaveCount(0);
@@ -2483,10 +2480,6 @@ test('subagent completed steps stay collapsed after finishing and inspector list
   await inspector.getByTestId('chat-inspector-step-toolu_step_1').click();
   await expect(inspector).toContainText('Tool details');
 
-  await turnSteps.locator('> summary').click();
-  await expect(turnSteps).toHaveJSProperty('open', true);
-  await subTree.locator('> summary').click();
-  await expect(subTree).toHaveJSProperty('open', true);
   await doneGroup.locator('> summary').click();
   await expect(doneGroup).toHaveJSProperty('open', true);
   await expect(subTree.getByTestId('chat-tool-toolu_step_1')).toBeVisible();
