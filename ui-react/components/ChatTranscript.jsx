@@ -569,6 +569,156 @@ function activeStepPreview(active, subThought, tail) {
   return '';
 }
 
+function extractSubagentPrompt(item) {
+  if (typeof item?.prompt === 'string' && item.prompt.trim()) return item.prompt.trim();
+  if (typeof item?.input !== 'string') return '';
+  const raw = item.input.trim();
+  if (!raw || raw === '{}') return '';
+  if (raw[0] === '{') {
+    try {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed?.prompt === 'string' && parsed.prompt.trim()) {
+        return parsed.prompt.trim();
+      }
+      if (typeof parsed?.task === 'string' && parsed.task.trim()) {
+        return parsed.task.trim();
+      }
+      if (typeof parsed?.description === 'string' && parsed.description.trim()) {
+        return parsed.description.trim();
+      }
+    } catch {
+      // Fall through to raw input.
+    }
+  }
+  return raw;
+}
+
+export function SubagentContent({
+  node,
+  selectedId,
+  onInspect,
+  subagentThoughtTails,
+  sessionWorking,
+  assistantLabel,
+  showEmptyHint = false,
+  testIdPrefix = 'chat-subagent',
+}) {
+  const { item, children = [], tail } = node;
+  const subThought = subagentThoughtTails?.[item.id] ?? '';
+  const promptText = extractSubagentPrompt(item);
+  const finalReply = typeof item.result?.text === 'string' ? item.result.text.trim() : '';
+
+  // Keep subagent assistant messages and active steps visible directly; fold consecutive
+  // completed tool/thought steps between them into compact collapsed pills.
+  const segments = [];
+  let doneBucket = null;
+  let bucketIdx = 0;
+  const flushDone = () => {
+    if (doneBucket) {
+      segments.push(doneBucket);
+      doneBucket = null;
+    }
+  };
+  for (const child of children) {
+    const active = isBranchActive(child, subagentThoughtTails, sessionWorking);
+    const isMessage = child.item.kind === 'assistant';
+    if (active || isMessage) {
+      flushDone();
+      segments.push({ kind: 'node', node: child });
+    } else {
+      if (!doneBucket) {
+        doneBucket = {
+          kind: 'done',
+          key: child.item.id,
+          isFirst: bucketIdx === 0,
+          items: [],
+          failed: 0,
+        };
+        bucketIdx += 1;
+      }
+      doneBucket.items.push(child);
+      if (effectiveNodeStatus(child, subagentThoughtTails, sessionWorking) === 'failed') {
+        doneBucket.failed += 1;
+      }
+    }
+  }
+  flushDone();
+
+  const renderChild = (child) => (
+    <TranscriptNode
+      key={child.item.id}
+      node={child}
+      selectedId={selectedId}
+      onInspect={onInspect}
+      subagentThoughtTails={subagentThoughtTails}
+      sessionWorking={sessionWorking}
+      assistantLabel={assistantLabel}
+    />
+  );
+
+  return (
+    <>
+      {promptText && (
+        <details className="chat-subagent-prompt" data-testid={`${testIdPrefix}-prompt-${item.id}`}>
+          <summary className="chat-subagent-prompt-summary">
+            <span className="chat-subagent-prompt-label">Prompt</span>
+            <span className="chat-subagent-prompt-preview">{previewSnippet(promptText, 90)}</span>
+          </summary>
+          <div className="chat-subagent-prompt-body">
+            <pre>{promptText}</pre>
+          </div>
+        </details>
+      )}
+      {segments.map((seg) =>
+        seg.kind === 'node' ? (
+          renderChild(seg.node)
+        ) : (
+          <details
+            key={seg.key}
+            className="chat-subagent-done"
+            data-failed={seg.failed > 0 ? 'true' : undefined}
+            data-testid={
+              seg.isFirst
+                ? `${testIdPrefix}-done-${item.id}`
+                : `${testIdPrefix}-done-${item.id}-${seg.key}`
+            }
+          >
+            <summary className="chat-subagent-done-summary">
+              <span>
+                {seg.items.length} completed {seg.items.length === 1 ? 'step' : 'steps'}
+              </span>
+              {seg.failed > 0 && (
+                <span className="chat-subagent-done-failed"> · {seg.failed} failed</span>
+              )}
+            </summary>
+            <div className="chat-subagent-done-list">{seg.items.map(renderChild)}</div>
+          </details>
+        ),
+      )}
+      {subThought && <ChatThoughtTail text={subThought} parentId={item.id} />}
+      {tail && <ChatTail text={tail} parentId={item.id} assistantLabel={assistantLabel} />}
+      {finalReply && (
+        <article
+          className="chat-subagent-reply"
+          data-error={item.result?.isError ? 'true' : undefined}
+          data-testid={`${testIdPrefix}-reply-${item.id}`}
+        >
+          <header className="chat-message-head">
+            <span className="chat-who">
+              {item.result?.isError ? 'Subagent error' : 'Subagent reply'}
+            </span>
+            <CopyButton text={finalReply} label="Copy reply" name="Copy subagent reply" />
+          </header>
+          <MarkdownView components={MARKDOWN_COMPONENTS}>{finalReply}</MarkdownView>
+        </article>
+      )}
+      {showEmptyHint && children.length === 0 && !subThought && !tail && !finalReply && (
+        <p className="chat-inspector-empty">Waiting for subagent steps…</p>
+      )}
+    </>
+  );
+}
+
 function SubagentBranch({
   node,
   label,
@@ -589,33 +739,14 @@ function SubagentBranch({
   const countLabel =
     count > 0 ? `${count} ${count === 1 ? 'step' : 'steps'}${liveSuffix}` : 'streaming';
 
-  const completed = [];
   const active = [];
-  let failedCompleted = 0;
   for (const child of node.children) {
     if (isBranchActive(child, subagentThoughtTails, sessionWorking)) {
       active.push(child);
-    } else {
-      completed.push(child);
-      if (effectiveNodeStatus(child, subagentThoughtTails, sessionWorking) === 'failed') {
-        failedCompleted += 1;
-      }
     }
   }
   const livePreview =
     status === 'running' && !expanded ? activeStepPreview(active, subThought, node.tail) : '';
-
-  const renderChild = (child) => (
-    <TranscriptNode
-      key={child.item.id}
-      node={child}
-      selectedId={selectedId}
-      onInspect={onInspect}
-      subagentThoughtTails={subagentThoughtTails}
-      sessionWorking={sessionWorking}
-      assistantLabel={assistantLabel}
-    />
-  );
 
   return (
     <details
@@ -658,28 +789,14 @@ function SubagentBranch({
         )}
       </summary>
       <div className="chat-subagent-children">
-        {completed.length > 0 && (
-          <details
-            className="chat-subagent-done"
-            data-failed={failedCompleted > 0 ? 'true' : undefined}
-            data-testid={`chat-subagent-done-${node.item.id}`}
-          >
-            <summary className="chat-subagent-done-summary">
-              <span>
-                {completed.length} completed {completed.length === 1 ? 'step' : 'steps'}
-              </span>
-              {failedCompleted > 0 && (
-                <span className="chat-subagent-done-failed"> · {failedCompleted} failed</span>
-              )}
-            </summary>
-            <div className="chat-subagent-done-list">{completed.map(renderChild)}</div>
-          </details>
-        )}
-        {active.map(renderChild)}
-        {subThought && <ChatThoughtTail text={subThought} parentId={node.item.id} />}
-        {node.tail && (
-          <ChatTail text={node.tail} parentId={node.item.id} assistantLabel={assistantLabel} />
-        )}
+        <SubagentContent
+          node={node}
+          selectedId={selectedId}
+          onInspect={onInspect}
+          subagentThoughtTails={subagentThoughtTails}
+          sessionWorking={sessionWorking}
+          assistantLabel={assistantLabel}
+        />
       </div>
     </details>
   );

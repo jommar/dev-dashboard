@@ -119,6 +119,7 @@ function SubagentDetail({
   sessionWorking,
   onSelectItem,
   onJumpToItem,
+  onOpenDialog,
 }) {
   const { item, children = [], tail } = node;
   const status = effectiveNodeStatus(node, subagentThoughtTails, sessionWorking);
@@ -154,6 +155,16 @@ function SubagentDetail({
             endedAt={timing.endedAt}
             live={timing.active}
           />
+          {onOpenDialog && (
+            <button
+              type="button"
+              className="btn subtle chat-inspector-jump"
+              data-testid="chat-inspector-open-dialog"
+              onClick={() => onOpenDialog(item.id)}
+            >
+              Open dialog
+            </button>
+          )}
           {onJumpToItem && (
             <button
               type="button"
@@ -489,6 +500,7 @@ export function ChatInspector({
   onSelectItem,
   onClearSelection,
   onJumpToItem,
+  onOpenSubagentDialog,
   turns,
   sessionWorking = true,
   onClose,
@@ -564,6 +576,7 @@ export function ChatInspector({
           sessionWorking={sessionWorking}
           onSelectItem={onSelectItem}
           onJumpToItem={onJumpToItem}
+          onOpenDialog={onOpenSubagentDialog}
         />
       ) : selectedItem?.kind === 'tool' ? (
         <ToolDetail

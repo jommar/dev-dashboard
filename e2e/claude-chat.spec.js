@@ -2375,7 +2375,7 @@ test('subagent completed steps stay collapsed after finishing and inspector list
     kind: 'tool',
     name: 'Agent',
     title: 'Run backend checks',
-    input: '{}',
+    input: '{"prompt":"Verify backend tests and summarize findings"}',
     result: null,
     truncated: false,
   };
@@ -2434,6 +2434,9 @@ test('subagent completed steps stay collapsed after finishing and inspector list
   await expect(subDialog).toBeVisible();
   await expect(subDialog).toContainText('Run backend checks');
   await expect(subDialog).toContainText('2 completed steps');
+  await expect(subDialog.getByTestId('chat-subagent-dialog-prompt-toolu_agent_done')).toContainText(
+    'Verify backend tests and summarize findings',
+  );
   const subDialogBox = await subDialog.boundingBox();
   expect(subDialogBox.height, 'subagent dialog body does not collapse to 0px').toBeGreaterThan(120);
   await subDialog.getByTestId('chat-subagent-dialog-close').click();
@@ -2459,6 +2462,7 @@ test('subagent completed steps stay collapsed after finishing and inspector list
   await expect(doneGroup).toHaveJSProperty('open', false);
   await expect(doneGroup.locator('> summary')).toHaveText('3 completed steps');
   await expect(subTree.getByTestId('chat-tool-toolu_step_3')).not.toBeVisible();
+  await expect(subTree.getByTestId('chat-subagent-reply-toolu_agent_done')).toContainText('Done');
 
   // Turns with subagents stay open so subagents remain visible inline in chat.
   const turnSteps = page.getByTestId(`chat-steps-${USER.id}`);

@@ -880,6 +880,7 @@ function ChatConversation({
         onSelectItem={setSelectedItemId}
         onClearSelection={() => setSelectedItemId(null)}
         onJumpToItem={handleJumpToItem}
+        onOpenSubagentDialog={setDialogSubagentId}
         turns={turns}
         sessionWorking={working}
         onClose={onCloseInspector}
