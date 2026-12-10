@@ -174,10 +174,10 @@ test('live built UI + real http-app + real ACP workflow, dialog, BotBar, Session
     if (msg.type() === 'error') consoleErrors.push(msg.text());
   });
   page.on('requestfailed', (req) => {
+    const pathname = new URL(req.url()).pathname;
     if (
-      reloading &&
-      ['/api/events', '/api/claude/chat/stream'].includes(new URL(req.url()).pathname) &&
-      req.failure()?.errorText === 'net::ERR_ABORTED'
+      req.failure()?.errorText === 'net::ERR_ABORTED' &&
+      (pathname === '/api/claude/chat/stream' || (reloading && pathname === '/api/events'))
     ) {
       return;
     }
@@ -214,34 +214,26 @@ test('live built UI + real http-app + real ACP workflow, dialog, BotBar, Session
     await promptInput.fill('Hello live ACP');
     await sendButton.click();
 
-    const transcript = dialog.getByTestId('claude-acp-transcript');
-    const messages = transcript.getByTestId('claude-acp-message');
-    const response = dialog.getByTestId('claude-acp-response');
-    await expect(transcript).toBeVisible();
-    await expect(messages).toHaveCount(2);
-    await expect(messages.nth(0)).toHaveAttribute('data-role', 'user');
-    await expect(messages.nth(0)).toContainText('Hello live ACP');
-    await expect(messages.nth(1)).toHaveAttribute('data-role', 'assistant');
-    await expect(messages.nth(1)).toContainText('[custom-acp] Hello live ACP');
-    await expect(response).toHaveText('[custom-acp] Hello live ACP');
-    await expect(dialog.getByTestId('claude-acp-session')).toContainText(
-      'custom · live-ses · end_turn',
-    );
-    await expect(dialog.getByTestId('claude-acp-error')).toHaveCount(0);
+    await expect(page).toHaveURL(/#\/chat\?session=live-sess-1$/);
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByTestId('chat-acp-badge')).toHaveText('Custom');
+    const ticketChatMessages = page.getByTestId('chat-log').locator('[data-kind="assistant"]');
+    await expect(ticketChatMessages.first()).toContainText('[custom-acp]');
+    await expect(ticketChatMessages.first()).toContainText('Ticket: TAP-9001');
+    await expect(ticketChatMessages.first()).toContainText('Hello live ACP');
+    await expect(page.getByTestId('chat-state')).toHaveText('Idle');
 
-    // Follow-up turn continues the live ACP session (session/resume) and keeps Turn 1 visible.
-    await promptInput.fill('Follow up live ACP');
-    await sendButton.click();
-    await expect(messages).toHaveCount(4);
-    await expect(messages.nth(0)).toContainText('Hello live ACP');
-    await expect(messages.nth(1)).toContainText('[custom-acp] Hello live ACP');
-    await expect(messages.nth(2)).toHaveAttribute('data-role', 'user');
-    await expect(messages.nth(2)).toContainText('Follow up live ACP');
-    await expect(messages.nth(3)).toHaveAttribute('data-role', 'assistant');
-    await expect(response).toHaveText('[custom-acp] Follow up live ACP');
-    await expect(dialog.getByTestId('claude-acp-error')).toHaveCount(0);
+    // Follow-up turn continues the ticket chat session right inside #/chat.
+    await page.locator('.chat-field textarea').fill('Follow up live ACP');
+    await page.getByTestId('chat-send').click();
+    await expect(ticketChatMessages.nth(1)).toContainText('[custom-acp] Follow up live ACP');
+    await expect(page.getByTestId('chat-state')).toHaveText('Idle');
 
-    // Launch split workflow ACP session via Investigate and plan.
+    // Return to My Tickets and launch split workflow ACP session via Investigate and plan.
+    await page.getByTestId('tab-my-tickets').click();
+    await expect(page.getByTestId('my-tickets-item-TAP-9001')).toBeVisible();
+    await page.getByTestId('claude-icon-TAP-9001').click();
+    await expect(dialog).toBeVisible();
     await dialog.getByTestId('claude-action-investigate').click();
     await expect(dialog.getByTestId('claude-step-acp-investigate')).toContainText('live-ses');
     await expect(dialog.getByTestId('claude-dialog-state')).not.toHaveText('not started');
@@ -310,10 +302,10 @@ test('live built UI + real ACP backend: interactive permissions, slash commands,
     if (msg.type() === 'error') consoleErrors.push(msg.text());
   });
   page.on('requestfailed', (req) => {
+    const pathname = new URL(req.url()).pathname;
     if (
-      reloading &&
-      ['/api/events', '/api/claude/chat/stream'].includes(new URL(req.url()).pathname) &&
-      req.failure()?.errorText === 'net::ERR_ABORTED'
+      req.failure()?.errorText === 'net::ERR_ABORTED' &&
+      (pathname === '/api/claude/chat/stream' || (reloading && pathname === '/api/events'))
     ) {
       return;
     }

@@ -43,7 +43,7 @@ import {
   pause,
   refused,
 } from './claude-launcher.mjs';
-import { resumeGoTo } from './claude-ticket-state.mjs';
+import { isTicketKey, resumeGoTo } from './claude-ticket-state.mjs';
 import { defaultHarness, harnessIdOf, harnessStamp } from './harness/index.mjs';
 import { settleSession } from './harness/session-entry.mjs';
 import { isSessionId } from './slack-watch-store.mjs';
@@ -203,6 +203,16 @@ function formatToolOutput(update) {
 // The first line of the first message, whitespace collapsed.
 const titleOf = (message) =>
   message.trim().split('\n')[0].replace(/\s+/g, ' ').slice(0, TITLE_LENGTH);
+
+function chatTitleOf(message, ticket) {
+  if (!ticket) return titleOf(message);
+  const trimmed = message.trim();
+  const body = trimmed.startsWith(`Ticket: ${ticket}`)
+    ? trimmed.replace(/^Ticket:[^\n]*(?:\n\(Orchestrator notes[^\n]*)?\s*/, '')
+    : trimmed;
+  const snippet = titleOf(body || trimmed);
+  return `${ticket} · ${snippet}`.slice(0, TITLE_LENGTH);
+}
 
 const isRecord = (value, file, allowAcpId = false) =>
   Boolean(value) &&
@@ -373,6 +383,7 @@ export function createClaudeChat({
     return {
       id: record.id,
       title: record.title,
+      ...(record.ticket && { ticket: record.ticket }),
       state: working ? 'working' : record.lastOutcome === 'failed' ? 'failed' : 'done',
       createdAt: record.createdAt,
       lastActiveAt: record.lastTurnAt,
@@ -934,10 +945,11 @@ export function createClaudeChat({
   }
 
   // A standalone chat that does not exist yet: its record, as `resolveSession` gives one.
-  function newChat(id, message) {
+  function newChat(id, message, ticket) {
     const record = {
       id,
-      title: titleOf(message),
+      title: chatTitleOf(message, ticket),
+      ...(ticket && { ticket }),
       cwd: path.join(home, 'pathwise'),
       createdAt: iso(),
       lastTurnAt: iso(),
@@ -1086,7 +1098,7 @@ export function createClaudeChat({
     return { ok: true, session: turn.session, chat: turn.record ? publicChat(turn.record) : null };
   }
 
-  async function sendAcp({ message, session, agent, command }) {
+  async function sendAcp({ message, session, agent, command, ticket }) {
     const resolvedAgent = resolveAcpAgent({ agent, command }, { fs });
     const resumingExisting = session !== undefined;
     const live = resumingExisting ? turns.get(session) : null;
@@ -1162,7 +1174,7 @@ export function createClaudeChat({
             }
           : {
               kind: 'chat',
-              title: titleOf(message),
+              title: chatTitleOf(message, ticket),
               acpAgent: effectiveResolved.agent,
               acpLabel: effectiveResolved.label,
               acpCommand: effectiveResolved.displayCommand,
@@ -1555,7 +1567,8 @@ export function createClaudeChat({
       if (!resumingExisting) {
         record = {
           id,
-          title: titleOf(message),
+          title: chatTitleOf(message, ticket),
+          ...(ticket && { ticket }),
           cwd,
           createdAt: iso(),
           lastTurnAt: iso(),
@@ -1620,23 +1633,27 @@ export function createClaudeChat({
 
   // Sends `message` to the session `session`, or to a new standalone chat when none is given. Answers
   // once the process has started.
-  async function send({ message, session, agent, command }) {
+  async function send({ message, session, agent, command, ticket }) {
     if (agent !== undefined || command !== undefined) {
       if (!acpClient) throw refused('harness_unsupported');
       resolveAcpAgent({ agent, command }, { fs });
+    }
+    if (ticket !== undefined && !isTicketKey(ticket)) {
+      throw invalid('INVALID_TICKET', 'Invalid ticket.');
     }
     if (!acpClient) requireChat();
     requireMessage(message);
     if (session !== undefined) requireSession(session);
     if (acpClient) {
-      return sendAcp({ message, session, agent, command });
+      return sendAcp({ message, session, agent, command, ticket });
     }
     const id = session ?? randomUUID();
     if (turns.has(id) || starting.has(id)) throw refused('chat_busy');
     starting.add(id);
     let release = null;
     try {
-      const target = session === undefined ? newChat(id, message) : await resolveSession(id);
+      const target =
+        session === undefined ? newChat(id, message, ticket) : await resolveSession(id);
       // One harness's CLI never resumes another harness's chat; refused before the mark or any write.
       if (target.kind === 'chat' && harnessIdOf(target.record) !== harness.id)
         throw refused('harness_unsupported');

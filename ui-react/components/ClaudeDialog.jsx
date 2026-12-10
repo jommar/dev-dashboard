@@ -369,9 +369,6 @@ export function ClaudeDialog({
   const [acpPresets, setAcpPresets] = useState(ACP_PRESETS);
   const [acpAgentState, setAcpAgentState] = useState(() => getAcpPreference());
   const [acpPrompt, setAcpPrompt] = useState('');
-  const [acpSessionId, setAcpSessionId] = useState('');
-  const [acpMessages, setAcpMessages] = useState([]);
-  const [acpStopReason, setAcpStopReason] = useState('');
   const [acpError, setAcpError] = useState('');
   const [acpSending, setAcpSending] = useState(false);
   // The Markdown viewer opened over this dialog: `{ name }` is the file to open first (or null).
@@ -473,8 +470,6 @@ export function ClaudeDialog({
       label: labelForAcpAgent(nextAgent, acpPresets),
     };
     setAcpAgentState(next);
-    setAcpSessionId('');
-    setAcpStopReason('');
     setAcpError('');
     setAcpPreference(next);
   };
@@ -488,8 +483,6 @@ export function ClaudeDialog({
       label: labelForAcpAgent(nextAgent, acpPresets),
     };
     setAcpAgentState(next);
-    setAcpSessionId('');
-    setAcpStopReason('');
     setAcpError('');
     setAcpPreference(next);
   };
@@ -963,20 +956,18 @@ export function ClaudeDialog({
 
               <ClaudeAcpPrompt
                 ticketKey={ticketKey}
+                summary={summary}
                 agent={acpAgentState.agent}
                 command={acpAgentState.command}
-                presets={acpPresets}
                 prompt={acpPrompt}
                 onPromptChange={setAcpPrompt}
-                sessionId={acpSessionId}
-                onSessionIdChange={setAcpSessionId}
-                messages={acpMessages}
-                onMessagesChange={setAcpMessages}
-                stopReason={acpStopReason}
-                onStopReasonChange={setAcpStopReason}
                 error={acpError}
                 onErrorChange={setAcpError}
                 onSendingChange={setAcpSending}
+                onChatStarted={(sessionId) => {
+                  onClose();
+                  window.location.hash = chatHref(sessionId);
+                }}
               />
 
               {entry.reason === 'answers_not_sent' && (

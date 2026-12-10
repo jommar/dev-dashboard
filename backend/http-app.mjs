@@ -565,12 +565,13 @@ export function createHttpHandler({ settings, manager, integrations = {} }) {
       claudeArtifacts.readProof(queryParam(req, 'key'), queryParam(req, 'run')),
     // The chat module validates the body, so nothing is read or started for a bad one.
     'POST /api/claude/chat/send': async (req) => {
-      const { message, session, agent, command } = await readJson(req);
+      const { message, session, agent, command, ticket } = await readJson(req);
       return claudeChat.send({
         message,
         session,
         ...(agent !== undefined && { agent }),
         ...(command !== undefined && { command }),
+        ...(ticket !== undefined && { ticket }),
       });
     },
     'POST /api/claude/chat/stop': async (req) => {
