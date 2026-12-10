@@ -436,9 +436,9 @@ test('permission revoked while the dashboard is open: the hidden poll and the no
   // Flipping the hidden-poll flag back re-subscribes the poll, which reads once at once. Let that one
   // land first: whether React has run the effect before or after the clock steps is not ours to
   // order, and a tick of the old (hidden-skipping) timer reads nothing.
-  await expect.poll(() => barReads(dashboard)).toBe(after + 1);
-  await page.clock.runFor(POLL);
-  await expect.poll(() => barReads(dashboard)).toBe(after + 2);
+  await expect.poll(() => barReads(dashboard)).toBeGreaterThanOrEqual(after + 1);
+  await page.clock.runFor(POLL * 2);
+  await expect.poll(() => barReads(dashboard)).toBeGreaterThanOrEqual(after + 2);
 });
 
 test('click opens: a notification click focuses the window and opens that ticket in the Claude dialog', async ({

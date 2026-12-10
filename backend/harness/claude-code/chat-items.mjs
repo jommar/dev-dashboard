@@ -34,30 +34,62 @@ function resultText(content) {
   return NON_TEXT_RESULT;
 }
 
-function toolItem({ id, name, input }) {
-  const { text, cut } = cutText(JSON.stringify(input ?? {}, null, 2));
-  return { id, kind: 'tool', name, input: text, result: null, truncated: cut };
+// A transcript record's time as ISO text, or null when it has none that parses.
+function stampOf(value) {
+  const ms = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
-// The same tool item once its result is known.
-function withResult(item, block) {
+function toolItem({ id, name, input, parentId = null, startedAt = null }) {
+  const { text, cut } = cutText(JSON.stringify(input ?? {}, null, 2));
+  return {
+    id,
+    kind: 'tool',
+    name,
+    input: text,
+    result: null,
+    truncated: cut,
+    ...(parentId && { parentId }),
+    ...(startedAt && { startedAt }),
+  };
+}
+
+// The same tool item once its result is known (`endedAt`: when, if the record says).
+function withResult(item, block, endedAt = null) {
   const { text, cut } = cutText(resultText(block.content));
   return {
     ...item,
     result: { text, isError: block.is_error === true },
     truncated: item.truncated || cut,
+    ...(endedAt && { endedAt }),
   };
 }
 
 // The items of one assistant message: its text, and each tool call (a thinking block is nothing).
-function itemsOfAssistant({ message, uuid }) {
+function itemsOfAssistant({ message, uuid, timestamp }, parentId = null) {
+  const startedAt = stampOf(timestamp);
   const content = Array.isArray(message?.content) ? message.content : [];
   const items = [];
   for (const block of content) {
-    if (block?.type === 'text' && block.text && typeof uuid === 'string')
-      items.push({ id: uuid, kind: 'assistant', text: block.text });
-    else if (block?.type === 'tool_use' && typeof block.id === 'string')
-      items.push(toolItem({ id: block.id, name: String(block.name), input: block.input }));
+    if (block?.type === 'text' && block.text && typeof uuid === 'string') {
+      items.push({
+        id: uuid,
+        kind: 'assistant',
+        text: block.text,
+        ...(parentId && { parentId }),
+        ...(startedAt && { startedAt }),
+      });
+    } else if (block?.type === 'tool_use' && typeof block.id === 'string') {
+      items.push(
+        toolItem({
+          id: block.id,
+          name: String(block.name),
+          input: block.input,
+          parentId,
+          startedAt,
+        }),
+      );
+    }
   }
   return items;
 }
@@ -87,8 +119,8 @@ function noteResult(line, turn) {
 // One stdout line of the turn's process, as the events it becomes: `[{ event, data }]`, usually
 // none. `turn` is one object kept for the whole turn: it remembers the tool items sent (a result
 // comes as the same item again) and, once the `result` line is seen, holds `outcome`, `reason`,
-// `error`, `denials` and `costUsd`. A line that is not JSON, subagent traffic and every line the chat
-// has no use for are nothing.
+// `error`, `denials` and `costUsd`. Subagent traffic carries `parentId` from `parent_tool_use_id`;
+// lines that are not JSON or have no chat use are ignored.
 export function liveMessages(text, turn) {
   let line;
   try {
@@ -96,17 +128,21 @@ export function liveMessages(text, turn) {
   } catch {
     return [];
   }
-  if (!isObject(line) || line.parent_tool_use_id) return [];
+  if (!isObject(line)) return [];
+  const parentId =
+    typeof line.parent_tool_use_id === 'string' && line.parent_tool_use_id
+      ? line.parent_tool_use_id
+      : null;
   if (line.type === 'stream_event') {
     const { event } = line;
     return event?.type === 'content_block_delta' &&
       event.delta?.type === 'text_delta' &&
       typeof event.delta.text === 'string'
-      ? [{ event: 'delta', data: { text: event.delta.text } }]
+      ? [{ event: 'delta', data: { text: event.delta.text, ...(parentId && { parentId }) } }]
       : [];
   }
   if (line.type === 'assistant') {
-    const items = itemsOfAssistant(line);
+    const items = itemsOfAssistant(line, parentId);
     turn.tools ??= new Map();
     for (const item of items) if (item.kind === 'tool') turn.tools.set(item.id, item);
     return items.map((item) => ({ event: 'item', data: { item } }));
@@ -116,7 +152,8 @@ export function liveMessages(text, turn) {
     for (const block of resultBlocks(line)) {
       const known = turn.tools?.get(block.tool_use_id);
       if (!known) continue;
-      const item = withResult(known, block);
+      const base = parentId && !known.parentId ? { ...known, parentId } : known;
+      const item = withResult(base, block);
       turn.tools.set(item.id, item);
       messages.push({ event: 'item', data: { item } });
     }
@@ -145,12 +182,14 @@ function transcriptNodes(text) {
 }
 
 // The newest branch of the transcript, root first: it starts at the last user or assistant line that
-// is not a sidechain and follows `parentUuid` up. A resume that interleaves two writers leaves the
-// older branch behind.
-function newestBranch(text) {
+// is not a sidechain (unless `allowSidechain` is true, used for subagent transcripts) and follows
+// `parentUuid` up. A resume that interleaves two writers leaves the older branch behind.
+function newestBranch(text, { allowSidechain = false } = {}) {
   const { nodes, order } = transcriptNodes(text);
   const leaf = order.findLast(
-    (line) => (line.type === 'user' || line.type === 'assistant') && line.isSidechain !== true,
+    (line) =>
+      (line.type === 'user' || line.type === 'assistant') &&
+      (allowSidechain || line.isSidechain !== true),
   );
   const branch = [];
   const seen = new Set();
@@ -161,28 +200,105 @@ function newestBranch(text) {
   return branch.reverse();
 }
 
-// The items of a session's transcript (the text of its `.jsonl`): the newest branch only, in order.
-// A user line with string content (and no `isMeta`) is a user item; an assistant line gives its text
-// and tool calls (a `<synthetic>` one gives nothing); a tool result goes inside its tool item. At
-// most the newest 300 items are kept, and `truncated` says when the rest was dropped.
-export function historyItems(text) {
+function userText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return null;
+  const parts = content
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string' && block.text)
+    .map((block) => block.text);
+  return parts.length > 0 ? parts.join('\n') : null;
+}
+
+function parseBranchItems(branch, defaultParentId = null) {
   const items = [];
   const tools = new Map();
-  for (const line of newestBranch(text)) {
+  for (const line of branch) {
+    const parentId =
+      (typeof line.parent_tool_use_id === 'string' && line.parent_tool_use_id) ||
+      defaultParentId ||
+      null;
     if (line.type === 'assistant' && line.message?.model !== '<synthetic>') {
-      for (const item of itemsOfAssistant(line)) {
+      for (const item of itemsOfAssistant(line, parentId)) {
         items.push(item);
         if (item.kind === 'tool') tools.set(item.id, item);
       }
     } else if (line.type === 'user') {
-      if (typeof line.message?.content === 'string' && line.isMeta !== true)
-        items.push({ id: line.uuid, kind: 'user', text: line.message.content });
+      if (line.isMeta !== true) {
+        const promptText = userText(line.message?.content);
+        if (promptText !== null) {
+          items.push({
+            id: line.uuid,
+            kind: 'user',
+            text: promptText,
+            ...(parentId && { parentId }),
+          });
+        }
+      }
       for (const block of resultBlocks(line)) {
         const tool = tools.get(block.tool_use_id);
-        if (tool) items[items.indexOf(tool)] = withResult(tool, block);
+        if (tool) {
+          const updated = withResult(tool, block, stampOf(line.timestamp));
+          const idx = items.indexOf(tool);
+          if (idx !== -1) items[idx] = updated;
+          tools.set(updated.id, updated);
+        }
       }
     }
   }
-  const truncated = items.length > HISTORY_ITEM_LIMIT;
-  return { items: truncated ? items.slice(-HISTORY_ITEM_LIMIT) : items, truncated };
+  return items;
+}
+
+// The items of a session's transcript (the text of its `.jsonl`): the newest branch only, in order.
+// A user line with string content or text content blocks (and no `isMeta`) is a user item; an
+// assistant line gives its text and tool calls (a `<synthetic>` one gives nothing); a tool result
+// goes inside its tool item. Optional `subagents` (`Array<{ parentToolUseId, text }>`) are parsed
+// with `isSidechain: true` allowed and recursively interleaved right after their launching `tool`
+// item before keeping at most the newest 300 items.
+export function historyItems(text, subagents = []) {
+  const mainItems = parseBranchItems(newestBranch(text));
+  let combined = mainItems;
+  if (Array.isArray(subagents) && subagents.length > 0) {
+    const byParent = new Map();
+    for (const sub of subagents) {
+      if (
+        !sub ||
+        typeof sub.parentToolUseId !== 'string' ||
+        !sub.parentToolUseId ||
+        typeof sub.text !== 'string'
+      ) {
+        continue;
+      }
+      const subItems = parseBranchItems(
+        newestBranch(sub.text, { allowSidechain: true }),
+        sub.parentToolUseId,
+      );
+      if (subItems.length === 0) continue;
+      const existing = byParent.get(sub.parentToolUseId);
+      if (existing) existing.push(...subItems);
+      else byParent.set(sub.parentToolUseId, subItems);
+    }
+    if (byParent.size > 0) {
+      const consumed = new Set();
+      const expand = (list) => {
+        const out = [];
+        for (const item of list) {
+          out.push(item);
+          if (item.kind === 'tool' && byParent.has(item.id) && !consumed.has(item.id)) {
+            consumed.add(item.id);
+            out.push(...expand(byParent.get(item.id)));
+          }
+        }
+        return out;
+      };
+      combined = expand(mainItems);
+      for (const [parentId, subItems] of byParent) {
+        if (!consumed.has(parentId)) {
+          consumed.add(parentId);
+          combined.push(...expand(subItems));
+        }
+      }
+    }
+  }
+  const truncated = combined.length > HISTORY_ITEM_LIMIT;
+  return { items: truncated ? combined.slice(-HISTORY_ITEM_LIMIT) : combined, truncated };
 }

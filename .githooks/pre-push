@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Run E2E browser tests locally before pushing (silent on success; prints errors on failure).
+# Pass --no-verify to git push to bypass in an emergency.
+log="$(mktemp)"
+trap 'rm -f "$log"' EXIT
+
+if ! npm run test:ui -- --reporter=dot >"$log" 2>&1; then
+  cat "$log" >&2
+  exit 1
+fi

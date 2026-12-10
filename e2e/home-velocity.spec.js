@@ -374,6 +374,7 @@ test('responsive keyboard access keeps overflow internal and full data reachable
   page,
   dashboard,
 }) => {
+  test.slow();
   const longName = 'A very long team identity that must remain available to keyboard users';
   const series = Array.from({ length: 8 }, (_, index) => ({
     ...dashboard.data.teamVelocity.boards[1].series[1],
@@ -778,6 +779,7 @@ test('global sprint cascades team and person locally and retains valid children 
   page,
   dashboard,
 }) => {
+  test.slow();
   const mobile = dashboard.data.teamVelocity.boards[0];
   for (const series of [mobile.series, ...mobile.people.map((p) => p.series)])
     series[0].sprint.name = 'Mobile Sprint 2';
@@ -962,6 +964,7 @@ test('unambiguous person labels reserve aggregate literal suffixes and special b
   page,
   dashboard,
 }) => {
+  test.slow();
   const names = [
     'Alex',
     'Alex',

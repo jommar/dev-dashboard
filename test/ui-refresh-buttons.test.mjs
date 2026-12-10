@@ -81,7 +81,7 @@ test('call sites carry their button class: primary, danger, and Home Refresh onl
 
   for (const [file, testId] of [
     ['ui-react/panels/DevtoolsPanel.jsx', 'data-testid="devtools-launch"'],
-    ['ui-react/panels/ChatPanel.jsx', 'data-testid="chat-send"'],
+    ['ui-react/components/ChatComposer.jsx', 'data-testid="chat-send"'],
     ['ui-react/panels/SlackPanel.jsx', 'data-testid="slack-connect"'],
   ])
     assert.match(buttonTag(read(file), testId), /className="primary"/, `${testId} is primary`);

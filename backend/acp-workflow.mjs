@@ -2,10 +2,11 @@
 // Manages launch, resume, stop, restart reconciliation, {STATUS_FILE} directory access,
 // fail-closed spec-review tool/path filtering, and lifecycle callbacks under ticket locks.
 
+import { randomUUID } from 'node:crypto';
 import fsDefault from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createAcpClient, isAcpSessionId } from './acp-client.mjs';
+import { EARLY_STOP_REASONS, createAcpClient, isAcpSessionId } from './acp-client.mjs';
 import { resolveAcpAgent } from './acp-agents.mjs';
 import { defaultClaudeLog } from './claude-log.mjs';
 import {
@@ -38,6 +39,140 @@ const EXPLICIT_REVIEW_MCP_ACTIONS = new Set([
   'slack_prepare_write',
   'slack_confirm_write',
 ]);
+
+const MAX_TURN_ITEMS = 500;
+const MAX_TOOL_TEXT = 16 * 1024;
+const MAX_SUBAGENT_TEXT = 64 * 1024;
+const MAX_COMMANDS_PER_SESSION = 200;
+const MAX_TOOL_LOCATIONS = 20;
+const MAX_TOOL_LOCATION_PATH = 1024;
+const MAX_TOOL_KIND = 64;
+const MAX_PLAN_ENTRIES = 50;
+const SUBAGENT_STATUSES = new Set(['running', 'completed', 'failed', 'cancelled', 'disconnected']);
+const PLAN_STATUSES = new Set(['pending', 'in_progress', 'completed']);
+const PLAN_PRIORITIES = new Set(['high', 'medium', 'low']);
+
+function boundCommands(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const cmd of raw) {
+    if (!cmd || typeof cmd.name !== 'string' || !cmd.name || /\s/.test(cmd.name)) continue;
+    const name = cmd.name.slice(0, 128);
+    if (seen.has(name)) continue;
+    seen.add(name);
+    const entry = {
+      name,
+      description: typeof cmd.description === 'string' ? cmd.description.slice(0, 512) : '',
+    };
+    if (typeof cmd.inputHint === 'string' && cmd.inputHint) {
+      entry.inputHint = cmd.inputHint.slice(0, 256);
+    }
+    out.push(entry);
+    if (out.length >= MAX_COMMANDS_PER_SESSION) break;
+  }
+  return out;
+}
+
+function extractParentId(update, updateSessionId, rootSessionId) {
+  const metaParent =
+    update?._meta?.claudeCode?.parentToolUseId ??
+    update?.parentToolUseId ??
+    update?.parent_tool_use_id;
+  if (typeof metaParent === 'string' && metaParent) return metaParent;
+  if (
+    typeof updateSessionId === 'string' &&
+    updateSessionId &&
+    rootSessionId &&
+    updateSessionId !== rootSessionId
+  ) {
+    return updateSessionId;
+  }
+  return null;
+}
+
+function normalizeSubagentStatus(status, fallback = 'running') {
+  if (typeof status !== 'string') return fallback;
+  const lowered = status.toLowerCase();
+  if (lowered === 'done') return 'completed';
+  if (lowered === 'error') return 'failed';
+  return SUBAGENT_STATUSES.has(lowered) ? lowered : fallback;
+}
+
+export function normalizeToolKind(kind) {
+  return typeof kind === 'string' && kind ? kind.slice(0, MAX_TOOL_KIND) : undefined;
+}
+
+export function normalizeToolLocations(rawLocations) {
+  if (!Array.isArray(rawLocations)) return [];
+  const out = [];
+  for (const loc of rawLocations) {
+    if (!loc || typeof loc !== 'object' || typeof loc.path !== 'string' || !loc.path) continue;
+    const entry = { path: loc.path.slice(0, MAX_TOOL_LOCATION_PATH) };
+    if (Number.isInteger(loc.line) && loc.line >= 1) entry.line = loc.line;
+    out.push(entry);
+    if (out.length >= MAX_TOOL_LOCATIONS) break;
+  }
+  return out;
+}
+
+export function normalizePlanEntries(rawEntries) {
+  if (!Array.isArray(rawEntries)) return [];
+  const out = [];
+  for (const entry of rawEntries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const content = typeof entry.content === 'string' ? entry.content.trim().slice(0, 512) : '';
+    if (!content) continue;
+    const status =
+      typeof entry.status === 'string' && PLAN_STATUSES.has(entry.status)
+        ? entry.status
+        : 'pending';
+    const priority =
+      typeof entry.priority === 'string' && PLAN_PRIORITIES.has(entry.priority)
+        ? entry.priority
+        : undefined;
+    out.push(priority ? { content, status, priority } : { content, status });
+    if (out.length >= MAX_PLAN_ENTRIES) break;
+  }
+  return out;
+}
+
+export function extractThoughtText(update) {
+  if (update?.content?.type === 'text' && typeof update.content.text === 'string') {
+    return update.content.text;
+  }
+  if (typeof update?.content === 'string') return update.content;
+  if (typeof update?.text === 'string') return update.text;
+  return '';
+}
+
+function cutToolText(text) {
+  if (typeof text !== 'string') return { text: '', cut: false };
+  if (text.length <= MAX_TOOL_TEXT) return { text, cut: false };
+  return { text: text.slice(0, MAX_TOOL_TEXT), cut: true };
+}
+
+function formatToolOutput(update) {
+  if (typeof update?.rawOutput === 'string') return update.rawOutput;
+  if (update?.rawOutput !== undefined && update?.rawOutput !== null) {
+    try {
+      return JSON.stringify(update.rawOutput, null, 2);
+    } catch {
+      return String(update.rawOutput);
+    }
+  }
+  if (Array.isArray(update?.content)) {
+    return update.content
+      .map((part) => {
+        if (typeof part?.text === 'string') return part.text;
+        if (typeof part?.content?.text === 'string') return part.content.text;
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
+}
 
 function shortIdOf(sessionId) {
   return String(sessionId).slice(0, 8);
@@ -196,6 +331,392 @@ export function createAcpWorkflow({
 } = {}) {
   const runs = new Map();
   const heldSessionIds = new Set();
+  const listeners = new Set();
+
+  function emit(sessionId, event, payload) {
+    if (!sessionId) return;
+    for (const listener of listeners) {
+      try {
+        listener(sessionId, event, payload);
+      } catch {}
+    }
+  }
+
+  function rememberItem(stream, item) {
+    const at = stream.items.findIndex((known) => known.id === item.id);
+    if (at !== -1) stream.items[at] = item;
+    else stream.items.push(item);
+    if (stream.items.length > MAX_TURN_ITEMS) {
+      stream.items.shift();
+      stream.truncated = true;
+    }
+  }
+
+  function flushStreamThought(stream) {
+    if (!stream.pendingThought) return;
+    const item = { id: randomUUID(), kind: 'thought', text: stream.pendingThought };
+    stream.pendingThought = '';
+    rememberItem(stream, item);
+    emit(stream.sessionId, 'item', { item });
+  }
+
+  function flushSubagentThought(stream, parentId) {
+    if (!parentId) return;
+    const text = stream.pendingSubagentThought.get(parentId);
+    if (!text) return;
+    stream.pendingSubagentThought.delete(parentId);
+    const item = { id: randomUUID(), kind: 'thought', text, parentId };
+    rememberItem(stream, item);
+    emit(stream.sessionId, 'item', { item });
+  }
+
+  function flushAllSubagentThought(stream) {
+    for (const parentId of [...stream.pendingSubagentThought.keys()]) {
+      flushSubagentThought(stream, parentId);
+    }
+  }
+
+  function flushStreamText(stream) {
+    if (!stream.pendingText) return;
+    const item = {
+      id: randomUUID(),
+      kind: 'assistant',
+      text: stream.pendingText,
+      startedAt: new Date(now()).toISOString(),
+    };
+    stream.pendingText = '';
+    rememberItem(stream, item);
+    emit(stream.sessionId, 'item', { item });
+  }
+
+  function flushSubagentText(stream, parentId) {
+    if (!parentId) return;
+    const text = stream.pendingSubagentText.get(parentId);
+    if (!text) return;
+    stream.pendingSubagentText.delete(parentId);
+    const item = { id: randomUUID(), kind: 'assistant', text, parentId };
+    rememberItem(stream, item);
+    emit(stream.sessionId, 'item', { item });
+  }
+
+  function flushAllSubagentText(stream) {
+    for (const parentId of [...stream.pendingSubagentText.keys()]) {
+      flushSubagentText(stream, parentId);
+    }
+  }
+
+  function ensureStreamStarted(stream, sessionId) {
+    if (sessionId && !stream.sessionId) stream.sessionId = sessionId;
+    if (!stream.sessionId || stream.startedEmitted) return;
+    stream.startedEmitted = true;
+    emit(stream.sessionId, 'state', { state: 'working' });
+    if (stream.userPrompt) {
+      const user = { id: randomUUID(), kind: 'user', text: stream.userPrompt };
+      rememberItem(stream, user);
+      emit(stream.sessionId, 'item', { item: user });
+    }
+  }
+
+  function createRunStream({ sessionId = null, prompt = null, isResume = false, prior = null }) {
+    const stream = {
+      sessionId,
+      isResume,
+      userPrompt: typeof prompt === 'string' && prompt ? prompt : null,
+      startedEmitted: false,
+      items: prior?.items ? [...prior.items] : [],
+      truncated: Boolean(prior?.truncated),
+      pendingThought: '',
+      pendingSubagentThought: new Map(),
+      pendingText: '',
+      pendingSubagentText: new Map(),
+      plan: Array.isArray(prior?.plan) ? [...prior.plan] : [],
+      commands: Array.isArray(prior?.commands) ? [...prior.commands] : [],
+      tools: new Map(),
+      subagents: new Map(),
+      denials: [],
+      ended: false,
+    };
+    const callbacks = {
+      onSession: (liveId) => {
+        ensureStreamStarted(stream, liveId);
+      },
+      onCommands: (commands) => {
+        if (stream.ended || !Array.isArray(commands)) return;
+        const bounded = boundCommands(commands);
+        stream.commands = bounded;
+        if (stream.sessionId) emit(stream.sessionId, 'commands', { commands: bounded });
+      },
+      onText: (chunk) => {
+        if (stream.ended || !chunk) return;
+        ensureStreamStarted(stream);
+        flushStreamThought(stream);
+        stream.pendingText += chunk;
+        emit(stream.sessionId, 'delta', { text: chunk });
+      },
+      onUpdate: (update, updateSessionId) => {
+        if (stream.ended || !update || typeof update !== 'object') return;
+        ensureStreamStarted(stream);
+        const parentId = extractParentId(update, updateSessionId, stream.sessionId);
+
+        if (update.sessionUpdate === 'agent_thought_chunk') {
+          const thoughtText = extractThoughtText(update);
+          if (!thoughtText) return;
+          if (parentId) {
+            const prev = stream.pendingSubagentThought.get(parentId) ?? '';
+            const remaining = MAX_SUBAGENT_TEXT - prev.length;
+            if (remaining > 0) {
+              const chunk = thoughtText.slice(0, remaining);
+              stream.pendingSubagentThought.set(parentId, prev + chunk);
+              emit(stream.sessionId, 'thought', { text: chunk, parentId });
+            }
+          } else {
+            const remaining = MAX_TOOL_TEXT - stream.pendingThought.length;
+            if (remaining > 0) {
+              const chunk = thoughtText.slice(0, remaining);
+              stream.pendingThought += chunk;
+              emit(stream.sessionId, 'thought', { text: chunk });
+            }
+          }
+          return;
+        }
+
+        if (update.sessionUpdate === 'plan' && Array.isArray(update.entries)) {
+          const entries = normalizePlanEntries(update.entries);
+          stream.plan = entries;
+          emit(stream.sessionId, 'plan', { entries });
+          return;
+        }
+
+        if (
+          parentId &&
+          update.sessionUpdate === 'agent_message_chunk' &&
+          update?.content?.type === 'text' &&
+          typeof update.content.text === 'string' &&
+          update.content.text
+        ) {
+          flushSubagentThought(stream, parentId);
+          const prev = stream.pendingSubagentText.get(parentId) ?? '';
+          const remaining = MAX_SUBAGENT_TEXT - prev.length;
+          if (remaining > 0) {
+            const chunk = update.content.text.slice(0, remaining);
+            stream.pendingSubagentText.set(parentId, prev + chunk);
+            emit(stream.sessionId, 'delta', { text: chunk, parentId });
+          }
+          return;
+        }
+
+        if (update.sessionUpdate === 'tool_call' && typeof update.toolCallId === 'string') {
+          if (parentId) {
+            flushSubagentThought(stream, parentId);
+            flushSubagentText(stream, parentId);
+          } else {
+            flushStreamThought(stream);
+            flushStreamText(stream);
+          }
+          const raw = update.rawInput ?? update.input ?? {};
+          const rawStr = typeof raw === 'string' ? raw : JSON.stringify(raw, null, 2);
+          const { text, cut } = cutToolText(rawStr);
+          const name = String(update.title || update.name || update.kind || 'tool');
+          const toolName = update?._meta?.claudeCode?.toolName ?? update?.name ?? undefined;
+          const toolKind = normalizeToolKind(update.kind);
+          const locations = normalizeToolLocations(update.locations);
+          const item = {
+            id: update.toolCallId,
+            kind: 'tool',
+            name,
+            input: text,
+            result: null,
+            truncated: cut,
+            ...(typeof toolName === 'string' && toolName ? { toolName } : {}),
+            ...(toolKind && { toolKind }),
+            ...(locations.length > 0 && { locations }),
+            ...(parentId && { parentId }),
+            startedAt: new Date(now()).toISOString(),
+          };
+          stream.tools.set(item.id, item);
+          rememberItem(stream, item);
+          emit(stream.sessionId, 'item', { item });
+        } else if (
+          update.sessionUpdate === 'tool_call_update' &&
+          typeof update.toolCallId === 'string'
+        ) {
+          const existing = stream.tools.get(update.toolCallId);
+          const effectiveParentId = parentId || existing?.parentId || null;
+          const toolKind = normalizeToolKind(update.kind);
+          const locations = normalizeToolLocations(update.locations);
+          if (update.status === 'completed' || update.status === 'failed') {
+            flushSubagentThought(stream, update.toolCallId);
+            flushSubagentText(stream, update.toolCallId);
+            const base = existing ?? {
+              id: update.toolCallId,
+              kind: 'tool',
+              name: String(update.title || update.name || 'tool'),
+              input: '{}',
+              result: null,
+              truncated: false,
+            };
+            const { text, cut } = cutToolText(formatToolOutput(update));
+            const item = {
+              ...base,
+              ...(toolKind && { toolKind }),
+              ...(locations.length > 0 && { locations }),
+              ...(effectiveParentId && { parentId: effectiveParentId }),
+              result: { text, isError: update.status === 'failed' },
+              truncated: base.truncated || cut,
+              endedAt: new Date(now()).toISOString(),
+            };
+            stream.tools.set(item.id, item);
+            rememberItem(stream, item);
+            emit(stream.sessionId, 'item', { item });
+          } else if (existing) {
+            const hasRaw = update.rawInput !== undefined || update.input !== undefined;
+            const nextName =
+              typeof update.title === 'string' && update.title
+                ? update.title
+                : typeof update.name === 'string' && update.name
+                  ? update.name
+                  : null;
+            if (
+              hasRaw ||
+              nextName ||
+              (effectiveParentId && !existing.parentId) ||
+              (toolKind && toolKind !== existing.toolKind) ||
+              locations.length > 0
+            ) {
+              const raw = hasRaw ? (update.rawInput ?? update.input ?? {}) : null;
+              const rawStr =
+                raw === null ? null : typeof raw === 'string' ? raw : JSON.stringify(raw, null, 2);
+              const cutRes = rawStr === null ? null : cutToolText(rawStr);
+              const item = {
+                ...existing,
+                ...(nextName && { name: nextName }),
+                ...(toolKind && { toolKind }),
+                ...(locations.length > 0 && { locations }),
+                ...(cutRes && { input: cutRes.text, truncated: existing.truncated || cutRes.cut }),
+                ...(effectiveParentId && { parentId: effectiveParentId }),
+              };
+              stream.tools.set(item.id, item);
+              rememberItem(stream, item);
+              emit(stream.sessionId, 'item', { item });
+            }
+          }
+        } else if (
+          update.sessionUpdate === 'subagent_spawned' &&
+          typeof update.subagentSessionId === 'string' &&
+          update.subagentSessionId
+        ) {
+          const item = {
+            id: update.subagentSessionId,
+            kind: 'subagent',
+            name: String(update.name || 'Subagent'),
+            task: String(update.task || ''),
+            ...(typeof update.prompt === 'string' && update.prompt
+              ? { prompt: update.prompt }
+              : {}),
+            status: 'running',
+            ...(parentId && { parentId }),
+          };
+          stream.subagents.set(item.id, item);
+          rememberItem(stream, item);
+          emit(stream.sessionId, 'item', { item });
+        } else if (
+          update.sessionUpdate === 'subagent_state_update' &&
+          typeof update.subagentSessionId === 'string' &&
+          update.subagentSessionId
+        ) {
+          const existing = stream.subagents.get(update.subagentSessionId);
+          if (existing) {
+            const status = normalizeSubagentStatus(update.state ?? update.status, existing.status);
+            if (status !== 'running') {
+              flushSubagentThought(stream, existing.id);
+              flushSubagentText(stream, existing.id);
+            }
+            const item = { ...existing, status };
+            stream.subagents.set(item.id, item);
+            rememberItem(stream, item);
+            emit(stream.sessionId, 'item', { item });
+          }
+        } else if (
+          update.sessionUpdate === 'subagent_update' &&
+          typeof (update.sessionId ?? update.subagentSessionId) === 'string'
+        ) {
+          const subId = update.sessionId ?? update.subagentSessionId;
+          if (!subId) return;
+          const existing = stream.subagents.get(subId);
+          const status = normalizeSubagentStatus(
+            update.state ?? update.status,
+            existing?.status ?? 'running',
+          );
+          if (status !== 'running') {
+            flushSubagentThought(stream, subId);
+            flushSubagentText(stream, subId);
+          }
+          const item = existing
+            ? {
+                ...existing,
+                ...(update.name ? { name: String(update.name) } : {}),
+                ...(update.task ? { task: String(update.task) } : {}),
+                status,
+              }
+            : {
+                id: subId,
+                kind: 'subagent',
+                name: String(update.name || 'Subagent'),
+                task: String(update.task || ''),
+                status,
+                ...(parentId && { parentId }),
+              };
+          stream.subagents.set(item.id, item);
+          rememberItem(stream, item);
+          emit(stream.sessionId, 'item', { item });
+        } else if (update.sessionUpdate === 'session_message') {
+          const msgParentId =
+            (typeof update.sessionId === 'string' && update.sessionId) || parentId || null;
+          const msgText =
+            typeof update.text === 'string'
+              ? update.text
+              : typeof update.content?.text === 'string'
+                ? update.content.text
+                : typeof update.content === 'string'
+                  ? update.content
+                  : '';
+          if (msgText) {
+            const item = {
+              id: typeof update.id === 'string' && update.id ? update.id : randomUUID(),
+              kind: update.role === 'user' ? 'user' : 'assistant',
+              text: msgText,
+              ...(msgParentId && { parentId: msgParentId }),
+            };
+            rememberItem(stream, item);
+            emit(stream.sessionId, 'item', { item });
+          }
+        }
+      },
+      onDenial: (toolName) => {
+        if (typeof toolName === 'string' && toolName) stream.denials.push(toolName);
+      },
+    };
+    return { stream, callbacks };
+  }
+
+  function finishRunStream(stream, { outcome, reason = null, error = null }) {
+    if (!stream || stream.ended) return;
+    stream.ended = true;
+    flushStreamThought(stream);
+    flushAllSubagentThought(stream);
+    flushStreamText(stream);
+    flushAllSubagentText(stream);
+    emit(stream.sessionId, 'state', {
+      state: 'idle',
+      turn: {
+        outcome,
+        reason,
+        error,
+        denials: [...stream.denials],
+        costUsd: null,
+      },
+    });
+  }
 
   function defaultCwd() {
     const preferred = path.join(home, 'pathwise');
@@ -322,15 +843,43 @@ export function createAcpWorkflow({
     };
   }
 
-  function trackRun({ entry, started, finishHandler }) {
+  // Adds the user's message to a run that is still working, through the agent's steering. Refuses
+  // `session_running` when the run cannot take one (no steering, or not working any more).
+  async function steer({ sessionId, message }) {
+    const entry = runs.get(sessionId);
+    if (!entry || entry.state !== 'working' || typeof entry.steer !== 'function') {
+      throw Object.assign(new Error('Claude action refused.'), {
+        code: 'CLAUDE_REFUSED',
+        status: 409,
+        errors: ['session_running'],
+      });
+    }
+    await entry.steer(message);
+    const item = { id: randomUUID(), kind: 'user', text: message };
+    if (entry.stream && !entry.stream.ended) {
+      rememberItem(entry.stream, item);
+      emit(sessionId, 'item', { item });
+    }
+    entry.lastActiveAt = now();
+    return { ok: true, session: sessionId };
+  }
+
+  function trackRun({ entry, started, stream, finishHandler }) {
+    entry.stream = stream;
+    ensureStreamStarted(stream, entry.sessionId);
     runs.set(entry.sessionId, entry);
     started.done.then(
       (res) => {
         entry.state = res.cancelled ? 'stopped' : 'done';
         entry.stopReason = res.stopReason ?? 'end_turn';
         entry.lastActiveAt = now();
+        entry.runningSince = null;
         entry.pid = null;
         entry.cancel = null;
+        finishRunStream(stream, {
+          outcome: res.cancelled ? 'stopped' : 'completed',
+          reason: !res.cancelled && EARLY_STOP_REASONS.has(res.stopReason) ? res.stopReason : null,
+        });
         Promise.resolve(
           finishHandler?.({
             sessionId: entry.sessionId,
@@ -349,8 +898,14 @@ export function createAcpWorkflow({
         entry.stopReason = isCancel ? 'cancelled' : err?.acpReason || 'acp_protocol_error';
         entry.error = isCancel ? null : entry.stopReason;
         entry.lastActiveAt = now();
+        entry.runningSince = null;
         entry.pid = null;
         entry.cancel = null;
+        finishRunStream(stream, {
+          outcome: isCancel ? 'stopped' : 'failed',
+          reason: isCancel ? null : entry.stopReason,
+          error: isCancel ? null : (err?.agentMessage ?? null),
+        });
         Promise.resolve(
           finishHandler?.({
             sessionId: entry.sessionId,
@@ -377,6 +932,8 @@ export function createAcpWorkflow({
     limits,
     allowedWritePaths,
     addDir,
+    permissionMode,
+    onPermissionRequest,
     onFinish: perCallOnFinish,
   } = {}) {
     const resolved = resolveAcpAgent({ agent, command }, { fs });
@@ -388,13 +945,17 @@ export function createAcpWorkflow({
       addDir,
     });
     const launchedAt = now();
+    const { stream, callbacks } = createRunStream({ prompt, isResume: false });
     let entry = null;
     let started;
     try {
       started = await acpClient.start({
         ...execOpts,
+        ...(permissionMode !== undefined && { permissionMode }),
+        ...(typeof onPermissionRequest === 'function' && { onPermissionRequest }),
         cwd,
         prompt,
+        ...callbacks,
         onActivity: () => {
           if (entry) entry.lastActiveAt = now();
         },
@@ -419,6 +980,7 @@ export function createAcpWorkflow({
       cwd,
       launchedAt,
       startedAt: now(),
+      runningSince: new Date(now()).toISOString(),
       lastActiveAt: now(),
       pid: started.pid,
       state: 'working',
@@ -427,9 +989,10 @@ export function createAcpWorkflow({
       allowedWritePaths: allowedWritePaths ?? [],
       limits: limits ?? null,
       cancel: started.cancel,
+      steer: started.canSteer ? started.steer : null,
     };
 
-    trackRun({ entry, started, finishHandler: perCallOnFinish ?? onFinish });
+    trackRun({ entry, started, stream, finishHandler: perCallOnFinish ?? onFinish });
 
     return {
       status: 'delivered',
@@ -451,6 +1014,8 @@ export function createAcpWorkflow({
     command,
     allowedWritePaths,
     addDir,
+    permissionMode,
+    onPermissionRequest,
     onFinish: perCallOnFinish,
   } = {}) {
     if (!isAcpSessionId(sessionId)) {
@@ -485,14 +1050,23 @@ export function createAcpWorkflow({
     });
 
     heldSessionIds.add(sessionId);
+    const { stream, callbacks } = createRunStream({
+      sessionId,
+      prompt: notice,
+      isResume: true,
+      prior: existing?.stream ?? null,
+    });
     let entry = null;
     let started;
     try {
       started = await acpClient.start({
         ...execOpts,
+        ...(permissionMode !== undefined && { permissionMode }),
+        ...(typeof onPermissionRequest === 'function' && { onPermissionRequest }),
         cwd: effectiveCwd,
         prompt: notice,
         sessionId,
+        ...callbacks,
         onActivity: () => {
           if (entry) entry.lastActiveAt = now();
         },
@@ -519,6 +1093,7 @@ export function createAcpWorkflow({
       cwd: effectiveCwd,
       launchedAt: existing?.launchedAt ?? now(),
       startedAt: existing?.startedAt ?? now(),
+      runningSince: new Date(now()).toISOString(),
       lastActiveAt: now(),
       pid: started.pid,
       state: 'working',
@@ -527,9 +1102,10 @@ export function createAcpWorkflow({
       allowedWritePaths: effectiveWritePaths,
       limits: effectiveLimits,
       cancel: started.cancel,
+      steer: started.canSteer ? started.steer : null,
     };
 
-    trackRun({ entry, started, finishHandler: perCallOnFinish ?? onFinish });
+    trackRun({ entry, started, stream, finishHandler: perCallOnFinish ?? onFinish });
 
     return {
       status: 'delivered',
@@ -548,6 +1124,7 @@ export function createAcpWorkflow({
       entry.state = 'stopped';
       entry.stopReason = 'cancelled';
       entry.lastActiveAt = now();
+      entry.runningSince = null;
       entry.cancel('user_cancel');
       return { status: 'stopped' };
     }
@@ -582,6 +1159,9 @@ export function createAcpWorkflow({
       command: entry.command,
       cwd: entry.cwd,
       state: entry.state ?? (entry.acpState === 'stopped' ? 'stopped' : 'done'),
+      ...(entry.state === 'working' && entry.runningSince
+        ? { runningSince: entry.runningSince }
+        : {}),
     };
   }
 
@@ -610,6 +1190,7 @@ export function createAcpWorkflow({
         state: run.state === 'working' ? 'working' : run.state === 'stopped' ? 'stopped' : 'done',
         status: run.state === 'working' ? 'busy' : null,
         ...(run.state === 'working' && run.pid != null ? { pid: run.pid } : {}),
+        ...(run.state === 'working' && run.runningSince ? { runningSince: run.runningSince } : {}),
       });
     }
 
@@ -669,6 +1250,7 @@ export function createAcpWorkflow({
       if (entry.state === 'working' && typeof entry.cancel === 'function') {
         entry.state = 'stopped';
         entry.stopReason = 'cancelled';
+        entry.runningSince = null;
         try {
           entry.cancel('shutdown');
         } catch (error) {
@@ -678,15 +1260,61 @@ export function createAcpWorkflow({
     }
   }
 
+  function subscribe(listener) {
+    if (typeof listener !== 'function') return () => {};
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  }
+
+  function getLiveRun(sessionId) {
+    const entry = runs.get(sessionId);
+    if (!entry || entry.state !== 'working' || !entry.stream) return null;
+    const pendingSubagentText = {};
+    for (const [parentId, text] of entry.stream.pendingSubagentText) {
+      if (text) pendingSubagentText[parentId] = text;
+    }
+    const pendingSubagentThought = {};
+    for (const [parentId, text] of entry.stream.pendingSubagentThought) {
+      if (text) pendingSubagentThought[parentId] = text;
+    }
+    return {
+      sessionId: entry.sessionId,
+      isResume: entry.stream.isResume,
+      runningSince: entry.runningSince ?? null,
+      items: [...entry.stream.items],
+      truncated: entry.stream.truncated,
+      pendingThought: entry.stream.pendingThought,
+      pendingSubagentThought,
+      pendingText: entry.stream.pendingText,
+      pendingSubagentText,
+      plan: [...(entry.stream.plan ?? [])],
+      commands: [...(entry.stream.commands ?? [])],
+    };
+  }
+
+  function getRunHistory(sessionId) {
+    const entry = runs.get(sessionId);
+    if (!entry?.stream?.items?.length) return null;
+    return {
+      items: [...entry.stream.items],
+      truncated: entry.stream.truncated,
+      commands: [...(entry.stream.commands ?? [])],
+    };
+  }
+
   return {
     launch,
     resume,
     stop,
+    steer,
     isHeld,
     hasSession,
     findSession,
     entries,
     lastActive,
+    subscribe,
+    getLiveRun,
+    getRunHistory,
     close,
   };
 }

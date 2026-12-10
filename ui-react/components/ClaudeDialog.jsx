@@ -48,6 +48,7 @@ import {
   workflowSteps,
 } from './ClaudeSteps.jsx';
 import { copyText } from '../../ui/dom.js';
+import { chatHref } from '../../ui/chat-stream.js';
 import { answerForOther, parseOptions } from '../../ui/question-options.js';
 import { say } from '../../ui/harness.js';
 import { useClaudeUsage } from '../hooks/useClaudeUsage.js';
@@ -202,17 +203,52 @@ const INDEPENDENT_NOTES = {
   },
 };
 
-function AcpStepBadge({ acpSessions, acpMeta, phase }) {
+function AcpStepBadge({ acpSessions, acpMeta, phase, onClose }) {
   const session = acpSessions?.[phase];
   if (!session) return null;
   const meta = typeof session === 'object' ? session : acpMeta?.[phase];
   const label = meta?.label || meta?.agent;
   const id = typeof session === 'string' ? session : session.sessionId;
-  const text = [label, id ? id.slice(0, 8) : ''].filter(Boolean).join(' · ');
-  if (!text) return null;
+  const shortId = id ? id.slice(0, 8) : '';
+  if (!label && !shortId) return null;
+  const icon = (
+    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+      <path
+        d="M3 3.5h10a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H6.5L3.5 14v-2.5H3a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1z"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+  const content = (
+    <>
+      {icon}
+      <span className="claude-step-acp-text">
+        {label}
+        {label && shortId ? ' · ' : ''}
+        {shortId && <span className="claude-step-acp-id">{shortId}</span>}
+      </span>
+    </>
+  );
+  if (id) {
+    return (
+      <DashboardTooltip title="Open live ACP chat">
+        <a
+          className="claude-step-acp"
+          href={chatHref(id)}
+          onClick={onClose}
+          data-testid={`claude-step-acp-${phase}`}
+        >
+          {content}
+        </a>
+      </DashboardTooltip>
+    );
+  }
   return (
     <span className="claude-step-acp" data-testid={`claude-step-acp-${phase}`}>
-      {text}
+      {content}
     </span>
   );
 }
@@ -231,6 +267,7 @@ function IndependentAction({
   acpMeta,
   onRun,
   onGoTo,
+  onClose,
   ticketKey,
   promptName,
   copyTestId,
@@ -239,35 +276,46 @@ function IndependentAction({
   onPromptError,
 }) {
   return (
-    <span className="claude-independent-cell">
-      <DashboardTooltip title={note} describeChild>
-        <span className="claude-independent-tip">
-          <Button
-            className="subtle claude-groom-run"
-            data-testid={testId}
-            aria-describedby={noteId}
-            disabled={disabled}
-            onClick={onRun}
-          >
-            {label}
-          </Button>
+    <div className="claude-independent-cell">
+      <span className="claude-independent-primary">
+        <DashboardTooltip title={note} describeChild>
+          <span className="claude-independent-tip">
+            <Button
+              className="subtle claude-groom-run"
+              data-testid={testId}
+              aria-describedby={noteId}
+              disabled={disabled}
+              onClick={onRun}
+            >
+              {label}
+            </Button>
+          </span>
+        </DashboardTooltip>
+        {promptName && (
+          <CopyPromptButton
+            variant="icon"
+            ticketKey={ticketKey}
+            name={promptName}
+            testId={copyTestId}
+            label={`Copy ${label.toLowerCase()} prompt`}
+            onCopied={onPromptCopied}
+            onCopyFailed={onPromptCopyFailed}
+            onError={onPromptError}
+          />
+        )}
+      </span>
+      {(hasSession || acpSessions?.[phase]) && (
+        <span className="claude-independent-meta">
+          {hasSession && <SessionChip phase={phase} onGoTo={onGoTo} />}
+          <AcpStepBadge
+            acpSessions={acpSessions}
+            acpMeta={acpMeta}
+            phase={phase}
+            onClose={onClose}
+          />
         </span>
-      </DashboardTooltip>
-      {promptName && (
-        <CopyPromptButton
-          variant="icon"
-          ticketKey={ticketKey}
-          name={promptName}
-          testId={copyTestId}
-          label={`Copy ${label.toLowerCase()} prompt`}
-          onCopied={onPromptCopied}
-          onCopyFailed={onPromptCopyFailed}
-          onError={onPromptError}
-        />
       )}
-      {hasSession && <SessionChip phase={phase} onGoTo={onGoTo} />}
-      <AcpStepBadge acpSessions={acpSessions} acpMeta={acpMeta} phase={phase} />
-    </span>
+    </div>
   );
 }
 
@@ -321,9 +369,6 @@ export function ClaudeDialog({
   const [acpPresets, setAcpPresets] = useState(ACP_PRESETS);
   const [acpAgentState, setAcpAgentState] = useState(() => getAcpPreference());
   const [acpPrompt, setAcpPrompt] = useState('');
-  const [acpSessionId, setAcpSessionId] = useState('');
-  const [acpMessages, setAcpMessages] = useState([]);
-  const [acpStopReason, setAcpStopReason] = useState('');
   const [acpError, setAcpError] = useState('');
   const [acpSending, setAcpSending] = useState(false);
   // The Markdown viewer opened over this dialog: `{ name }` is the file to open first (or null).
@@ -425,8 +470,6 @@ export function ClaudeDialog({
       label: labelForAcpAgent(nextAgent, acpPresets),
     };
     setAcpAgentState(next);
-    setAcpSessionId('');
-    setAcpStopReason('');
     setAcpError('');
     setAcpPreference(next);
   };
@@ -440,8 +483,6 @@ export function ClaudeDialog({
       label: labelForAcpAgent(nextAgent, acpPresets),
     };
     setAcpAgentState(next);
-    setAcpSessionId('');
-    setAcpStopReason('');
     setAcpError('');
     setAcpPreference(next);
   };
@@ -662,6 +703,7 @@ export function ClaudeDialog({
                         acpSessions={entry.acpSessions}
                         acpMeta={entry.acp}
                         phase={step.phase}
+                        onClose={onClose}
                       />
                       <CopyPromptButton
                         ticketKey={ticketKey}
@@ -802,10 +844,10 @@ export function ClaudeDialog({
               {/* The independent actions are not steps: each works on any ticket, on its own. One row of
                   buttons (each with its session chip), then what each does and what it left. */}
               <section className="claude-groom" aria-labelledby={`${hintId}-groom`}>
+                <span className="claude-groom-title" id={`${hintId}-groom`}>
+                  Independent
+                </span>
                 <div className="claude-groom-main">
-                  <span className="claude-groom-title" id={`${hintId}-groom`}>
-                    Independent
-                  </span>
                   <IndependentAction
                     label="Groom ticket"
                     note={INDEPENDENT_NOTES.groom.text}
@@ -818,6 +860,7 @@ export function ClaudeDialog({
                     acpMeta={entry.acp}
                     onRun={() => run(() => launch(ticketKey, GROOM, acpOpts))}
                     onGoTo={() => copyCommand('groom')}
+                    onClose={onClose}
                     ticketKey={ticketKey}
                     promptName={GROOM}
                     copyTestId="claude-copy-prompt-groom"
@@ -837,6 +880,7 @@ export function ClaudeDialog({
                     acpMeta={entry.acp}
                     onRun={() => setChecking(true)}
                     onGoTo={() => copyCommand('e2e')}
+                    onClose={onClose}
                   />
                   <IndependentAction
                     label="Request code review"
@@ -850,6 +894,7 @@ export function ClaudeDialog({
                     acpMeta={entry.acp}
                     onRun={() => run(() => launch(ticketKey, REVIEW_REQUEST, acpOpts))}
                     onGoTo={() => copyCommand('reviewRequest')}
+                    onClose={onClose}
                     ticketKey={ticketKey}
                     promptName={REVIEW_REQUEST}
                     copyTestId="claude-copy-prompt-review-request"
@@ -911,20 +956,18 @@ export function ClaudeDialog({
 
               <ClaudeAcpPrompt
                 ticketKey={ticketKey}
+                summary={summary}
                 agent={acpAgentState.agent}
                 command={acpAgentState.command}
-                presets={acpPresets}
                 prompt={acpPrompt}
                 onPromptChange={setAcpPrompt}
-                sessionId={acpSessionId}
-                onSessionIdChange={setAcpSessionId}
-                messages={acpMessages}
-                onMessagesChange={setAcpMessages}
-                stopReason={acpStopReason}
-                onStopReasonChange={setAcpStopReason}
                 error={acpError}
                 onErrorChange={setAcpError}
                 onSendingChange={setAcpSending}
+                onChatStarted={(sessionId) => {
+                  onClose();
+                  window.location.hash = chatHref(sessionId);
+                }}
               />
 
               {entry.reason === 'answers_not_sent' && (

@@ -259,7 +259,7 @@ export function createAcpDialog({
         agent: resolved.agent,
         ticket: key ?? null,
       });
-      throw failed(reason);
+      throw failed(reason, error?.agentMessage);
     } finally {
       signal?.removeEventListener('abort', onExternalAbort);
       activeTurns.delete(requestId);

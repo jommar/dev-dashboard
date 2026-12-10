@@ -32,6 +32,7 @@ import {
 const TICKETS = '/api/claude/tickets';
 const SEND = '/api/claude/chat/send';
 const STOP = '/api/claude/chat/stop';
+const PERMISSION = '/api/claude/chat/permission';
 const STOP_SESSION = '/api/claude/stop';
 const STREAM = '/api/claude/chat/stream';
 const IMPLEMENT_ID = 'bbbb2222';
@@ -250,13 +251,18 @@ const GUARDS = [
   ['a content type that is not JSON', { 'content-type': 'text/plain' }, 415],
 ];
 
-for (const route of [SEND, STOP, STOP_SESSION])
+for (const route of [SEND, STOP, STOP_SESSION, PERMISSION])
   for (const [label, headers, status] of GUARDS)
     test(`scenario 17: POST ${route} refuses ${label} before any file access or spawn`, async (t) => {
       const f = await fixture(t);
       f.recorder.clearCalls();
       const res = await f.http.raw('POST', route, {
-        body: JSON.stringify({ message: 'hello', session: UUID_1 }),
+        body: JSON.stringify({
+          message: 'hello',
+          session: UUID_1,
+          requestId: 'r1',
+          optionId: 'a1',
+        }),
         headers: { 'content-type': 'application/json', ...headers },
       });
       assert.equal(res.status, status);

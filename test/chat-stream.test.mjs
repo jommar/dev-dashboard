@@ -4,7 +4,9 @@
 // The source is a fake: nothing here touches a network.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as chatStream from '../ui/chat-stream.js';
 import {
+  buildChatTree,
   chatReducer,
   chatSessionFromQuery,
   costLabel,
@@ -213,4 +215,394 @@ test('chatSessionFromQuery accepts UUIDs and safe opaque ACP session IDs', () =>
   for (const bad of ['', 'bad..id', 'a/b', 'has space', 'x'.repeat(129)]) {
     assert.equal(chatSessionFromQuery(`?session=${encodeURIComponent(bad)}`), null);
   }
+});
+
+test('chatReducer tracks session commands from hello and commands events', () => {
+  const cmd1 = [{ name: 'review', description: 'Review PR', inputHint: '<pr>' }];
+  const cmd2 = [{ name: 'plan', description: 'Plan work' }];
+  let view = say(null, 'hello', hello({ commands: cmd1 }));
+  assert.deepEqual(view.commands, cmd1);
+
+  view = say(view, 'commands', { commands: cmd2 });
+  assert.deepEqual(view.commands, cmd2);
+
+  // Explicit empty array replaces previous commands.
+  view = say(view, 'commands', { commands: [] });
+  assert.deepEqual(view.commands, []);
+
+  // Commands before hello are ignored.
+  assert.equal(say(null, 'commands', { commands: cmd1 }), null);
+});
+
+test('chatReducer tracks pending interactive permissions across hello, permission, and idle', () => {
+  const perm1 = {
+    requestId: 'req-1',
+    status: 'pending',
+    toolCall: { toolCallId: 't1', name: 'Bash', title: 'Run tests', kind: 'execute' },
+    options: [{ optionId: 'allow-1', kind: 'allow_once', name: 'Allow once' }],
+    createdAt: '2026-12-07T00:00:00.000Z',
+  };
+  const perm2 = {
+    requestId: 'req-2',
+    status: 'pending',
+    toolCall: { toolCallId: 't2', name: 'Write', title: 'Write file', kind: 'edit' },
+    options: [{ optionId: 'allow-2', kind: 'allow_once', name: 'Allow once' }],
+    createdAt: '2026-12-07T00:00:01.000Z',
+  };
+
+  let view = frozen(
+    say(null, 'hello', hello({ state: 'working', live: true, pendingPermissions: [perm1] })),
+  );
+  assert.deepEqual(view.permissions, [perm1]);
+
+  // Upsert perm2 concurrently without disturbing perm1.
+  view = frozen(say(view, 'permission', perm2));
+  assert.deepEqual(view.permissions, [perm1, perm2]);
+
+  // Resolve perm1 -> only perm2 remains.
+  view = frozen(
+    say(view, 'permission', { requestId: 'req-1', status: 'resolved', optionId: 'allow-1' }),
+  );
+  assert.deepEqual(view.permissions, [perm2]);
+
+  // Idle clears any remaining permissions.
+  view = say(view, 'state', {
+    state: 'idle',
+    turn: { outcome: 'stopped', reason: null, error: null, denials: [], costUsd: null },
+  });
+  assert.deepEqual(view.permissions, []);
+});
+
+test('chatReducer isolates subagent delta tails by parentId and flushes them on assistant item or idle', () => {
+  let view = frozen(say(null, 'hello', hello({ state: 'working', live: true })));
+  view = frozen(say(view, 'delta', { text: 'Top ' }));
+  view = frozen(say(view, 'delta', { text: 'Sub1 ', parentId: 'toolu_p1' }));
+  view = frozen(say(view, 'delta', { text: 'part2', parentId: 'toolu_p1' }));
+  view = frozen(say(view, 'delta', { text: 'Sub2', parentId: 'toolu_p2' }));
+
+  assert.equal(view.tail, 'Top ');
+  assert.deepEqual(view.subagentTails, { toolu_p1: 'Sub1 part2', toolu_p2: 'Sub2' });
+
+  // Finalizing subagent assistant item clears only that parentId's tail.
+  view = frozen(
+    say(view, 'item', {
+      item: { id: 'sub-a1', kind: 'assistant', text: 'Sub1 part2', parentId: 'toolu_p1' },
+    }),
+  );
+  assert.equal(view.tail, 'Top ');
+  assert.deepEqual(view.subagentTails, { toolu_p2: 'Sub2' });
+
+  // Idle flushes both top-level tail and remaining subagentTails.
+  const idle = say(view, 'state', {
+    state: 'idle',
+    turn: { outcome: 'stopped', reason: null, error: null, denials: [], costUsd: null },
+  });
+  assert.equal(idle.tail, '');
+  assert.deepEqual(idle.subagentTails, {});
+  assert.equal(idle.items.at(-2).kind, 'assistant');
+  assert.equal(idle.items.at(-2).text, 'Top ');
+  assert.equal(idle.items.at(-1).kind, 'assistant');
+  assert.equal(idle.items.at(-1).parentId, 'toolu_p2');
+  assert.equal(idle.items.at(-1).text, 'Sub2');
+});
+
+test('createChatStream forwards commands and permission events only after hello', () => {
+  const source = fakeSource();
+  const stream = createChatStream({ open: () => source });
+  const heard = [];
+  stream.listen((event) => heard.push(event));
+
+  source.say('commands', { commands: [{ name: 'ignored' }] });
+  source.say('permission', { requestId: 'r0', status: 'pending' });
+  assert.deepEqual(heard, []);
+
+  source.say('hello', hello());
+  source.say('commands', { commands: [{ name: 'review' }] });
+  source.say('permission', { requestId: 'r1', status: 'pending', options: [] });
+  assert.deepEqual(
+    heard.map((e) => e.type),
+    ['hello', 'commands', 'permission'],
+  );
+});
+
+test('buildChatTree groups nested subagent items, attaches live tails, synthesizes missing parents, and resists cycles', () => {
+  const items = [
+    { id: 'u1', kind: 'user', text: 'Investigate' },
+    { id: 't1', kind: 'tool', name: 'Agent', input: '{}', result: null },
+    {
+      id: 't2',
+      kind: 'tool',
+      name: 'Read',
+      input: '{}',
+      result: { text: 'ok', isError: false },
+      parentId: 't1',
+    },
+    { id: 't3', kind: 'tool', name: 'Grep', input: '{}', result: null, parentId: 't2' },
+    { id: 'a_sub', kind: 'assistant', text: 'Found it', parentId: 't1' },
+    // Missing parent (e.g., truncated history) gets synthesized at this position.
+    {
+      id: 'orphan_child',
+      kind: 'assistant',
+      text: 'Orphan subagent reply',
+      parentId: 'missing_parent',
+    },
+    // Cyclic items must not cause infinite recursion.
+    { id: 'cyc1', kind: 'tool', name: 'A', input: '{}', result: null, parentId: 'cyc2' },
+    { id: 'cyc2', kind: 'tool', name: 'B', input: '{}', result: null, parentId: 'cyc1' },
+  ];
+
+  const tree = buildChatTree(items, { t1: 'Still thinking...', live_only: 'Fresh subagent' });
+  assert.deepEqual(
+    tree.map((n) => n.item.id),
+    ['u1', 't1', 'missing_parent', 'cyc2', 'live_only'],
+  );
+
+  const t1Node = tree[1];
+  assert.equal(t1Node.tail, 'Still thinking...');
+  assert.deepEqual(
+    t1Node.children.map((n) => n.item.id),
+    ['t2', 'a_sub'],
+  );
+  assert.deepEqual(
+    t1Node.children[0].children.map((n) => n.item.id),
+    ['t3'],
+  );
+
+  const synth = tree[2];
+  assert.equal(synth.item.kind, 'subagent');
+  assert.equal(synth.children[0].item.id, 'orphan_child');
+
+  const cyc2Node = tree[3];
+  assert.equal(cyc2Node.children[0].item.id, 'cyc1');
+
+  const liveOnly = tree[4];
+  assert.equal(liveOnly.item.kind, 'subagent');
+  assert.equal(liveOnly.item.status, 'running');
+  assert.equal(liveOnly.tail, 'Fresh subagent');
+});
+
+test('createChatStream forwards thought and plan events only after hello', () => {
+  const source = fakeSource();
+  const stream = createChatStream({ open: () => source });
+  const heard = [];
+  stream.listen((event) => heard.push(event));
+
+  source.say('thought', { text: 'before hello' });
+  source.say('plan', { entries: [{ content: 'Ignored', status: 'pending' }] });
+  assert.deepEqual(heard, []);
+
+  source.say('hello', hello());
+  source.say('thought', { text: 'Checking files' });
+  source.say('plan', { entries: [{ content: 'Read code', status: 'in_progress' }] });
+  assert.deepEqual(heard, [
+    { type: 'hello', data: hello() },
+    { type: 'thought', data: { text: 'Checking files' } },
+    { type: 'plan', data: { entries: [{ content: 'Read code', status: 'in_progress' }] } },
+  ]);
+});
+
+test('chatReducer tracks thought tails by parentId, clears on thought item or idle, without mutating input', () => {
+  assert.equal(say(null, 'thought', { text: 'ignored' }), null);
+
+  let view = frozen(say(null, 'hello', hello({ state: 'working', live: true })));
+  assert.equal(view.thoughtTail, '');
+  assert.deepEqual(view.subagentThoughtTails, {});
+
+  view = frozen(say(view, 'thought', { text: 'First ' }));
+  view = frozen(say(view, 'thought', { text: 'thought' }));
+  view = frozen(say(view, 'thought', { text: 'Sub ', parentId: 'toolu_p1' }));
+  view = frozen(say(view, 'thought', { text: 'idea', parentId: 'toolu_p1' }));
+  view = frozen(say(view, 'thought', { text: 'Other', parentId: 'toolu_p2' }));
+  assert.equal(view.thoughtTail, 'First thought');
+  assert.deepEqual(view.subagentThoughtTails, { toolu_p1: 'Sub idea', toolu_p2: 'Other' });
+
+  // Finalized subagent thought clears only that parentId's live thought tail.
+  view = frozen(
+    say(view, 'item', {
+      item: { id: 'th-sub1', kind: 'thought', text: 'Sub idea', parentId: 'toolu_p1' },
+    }),
+  );
+  assert.equal(view.thoughtTail, 'First thought');
+  assert.deepEqual(view.subagentThoughtTails, { toolu_p2: 'Other' });
+
+  // Finalized top-level thought clears only top-level thoughtTail.
+  view = frozen(
+    say(view, 'item', {
+      item: { id: 'th-1', kind: 'thought', text: 'First thought' },
+    }),
+  );
+  assert.equal(view.thoughtTail, '');
+  assert.deepEqual(view.subagentThoughtTails, { toolu_p2: 'Other' });
+
+  // Idle clears any remaining live thought tails.
+  view = frozen(say(view, 'thought', { text: 'Interrupted' }));
+  const idle = say(view, 'state', {
+    state: 'idle',
+    turn: { outcome: 'stopped', reason: null, error: null, denials: [], costUsd: null },
+  });
+  assert.equal(idle.thoughtTail, '');
+  assert.deepEqual(idle.subagentThoughtTails, {});
+});
+
+test('chatReducer initializes and updates plan from hello and plan events without mutating input', () => {
+  assert.equal(say(null, 'plan', { entries: [{ content: 'No hello', status: 'pending' }] }), null);
+
+  const emptyHello = frozen(say(null, 'hello', hello()));
+  assert.deepEqual(emptyHello.plan, []);
+
+  const initialPlan = [
+    { content: 'Inspect reducer', status: 'completed', priority: 'high' },
+    { content: 'Add tests', status: 'in_progress', priority: 'medium' },
+  ];
+  let view = frozen(say(null, 'hello', hello({ plan: initialPlan })));
+  assert.deepEqual(view.plan, initialPlan);
+
+  const updatedPlan = [
+    { content: 'Inspect reducer', status: 'completed', priority: 'high' },
+    { content: 'Add tests', status: 'completed', priority: 'medium' },
+    { content: 'Run suite', status: 'pending', priority: 'low' },
+  ];
+  view = frozen(say(view, 'plan', { entries: updatedPlan }));
+  assert.deepEqual(view.plan, updatedPlan);
+
+  view = frozen(say(view, 'plan', { entries: [] }));
+  assert.deepEqual(view.plan, []);
+});
+
+test('groupChatTurns partitions tree roots into ordered turns with counts and without mutating input', () => {
+  assert.equal(typeof chatStream.groupChatTurns, 'function');
+  assert.deepEqual(chatStream.groupChatTurns([]), []);
+
+  const items = [
+    { id: 'pre-th', kind: 'thought', text: 'Bootstrapping workflow' },
+    {
+      id: 'pre-t1',
+      kind: 'tool',
+      name: 'Read',
+      input: '{}',
+      result: { text: 'ok', isError: false },
+    },
+    { id: 'pre-a1', kind: 'assistant', text: 'Workflow ready' },
+    { id: 'u1', kind: 'user', text: 'Check tests' },
+    { id: 'th1', kind: 'thought', text: 'Running test suite' },
+    {
+      id: 't1',
+      kind: 'tool',
+      name: 'Bash',
+      input: '{}',
+      result: { text: 'pass', isError: false },
+    },
+    {
+      id: 't2',
+      kind: 'tool',
+      name: 'Bash',
+      input: '{}',
+      result: { text: 'exit 1', isError: true },
+    },
+    { id: 'sub1', kind: 'subagent', name: 'Explorer', task: 'Find failing test', status: 'done' },
+    { id: 'a1', kind: 'assistant', text: 'One test failed.' },
+    { id: 'u2', kind: 'user', text: 'Summarize' },
+    { id: 'a2', kind: 'assistant', text: 'All clear now.' },
+  ];
+
+  const tree = frozen(buildChatTree(items));
+  const turns = chatStream.groupChatTurns(tree);
+
+  assert.equal(turns.length, 3);
+  assert.equal(new Set(turns.map((t) => t.id)).size, 3);
+  for (const turn of turns) {
+    assert.equal(typeof turn.id, 'string');
+    assert.ok(turn.id.length > 0);
+  }
+
+  // Turn 0: leading non-user nodes form an initial turn with userNode: null.
+  assert.equal(turns[0].userNode, null);
+  assert.deepEqual(
+    turns[0].steps.map((n) => n.item.id),
+    ['pre-th', 'pre-t1'],
+  );
+  assert.deepEqual(
+    turns[0].assistantNodes.map((n) => n.item.id),
+    ['pre-a1'],
+  );
+  assert.equal(turns[0].toolCount, 1);
+  assert.equal(turns[0].subagentCount, 0);
+  assert.equal(turns[0].failedToolCount, 0);
+
+  // Turn 1: user prompt + thought/tools/subagent steps + assistant response.
+  assert.equal(turns[1].userNode.item.id, 'u1');
+  assert.deepEqual(
+    turns[1].steps.map((n) => n.item.id),
+    ['th1', 't1', 't2', 'sub1'],
+  );
+  assert.deepEqual(
+    turns[1].assistantNodes.map((n) => n.item.id),
+    ['a1'],
+  );
+  assert.equal(turns[1].toolCount, 2);
+  assert.equal(turns[1].subagentCount, 1);
+  assert.equal(turns[1].failedToolCount, 1);
+
+  // Turn 2: user prompt + direct assistant response with zero steps.
+  assert.equal(turns[2].userNode.item.id, 'u2');
+  assert.deepEqual(turns[2].steps, []);
+  assert.deepEqual(
+    turns[2].assistantNodes.map((n) => n.item.id),
+    ['a2'],
+  );
+  assert.equal(turns[2].toolCount, 0);
+  assert.equal(turns[2].subagentCount, 0);
+  assert.equal(turns[2].failedToolCount, 0);
+});
+
+test('groupChatTurns preserves interleaved chat/activity segments and relocates finished subagents to completion order', () => {
+  const runningItems = [
+    { id: 'u1', kind: 'user', text: 'Run checks' },
+    { id: 'a1', kind: 'assistant', text: 'Starting coder.', startedAt: '2026-01-01T00:00:01Z' },
+    {
+      id: 'agent1',
+      kind: 'tool',
+      name: 'Agent',
+      title: 'Backend coder',
+      input: '{}',
+      result: null,
+      startedAt: '2026-01-01T00:00:02Z',
+    },
+    {
+      id: 'child1',
+      kind: 'tool',
+      name: 'Bash',
+      input: '{}',
+      result: null,
+      parentId: 'agent1',
+      startedAt: '2026-01-01T00:00:03Z',
+    },
+    { id: 'a2', kind: 'assistant', text: 'Checking status...', startedAt: '2026-01-01T00:00:10Z' },
+    { id: 'a3', kind: 'assistant', text: 'Still waiting...', startedAt: '2026-01-01T00:00:20Z' },
+  ];
+
+  // While running, subagent stays at its launch position between a1 and a2.
+  const runningTurns = chatStream.groupChatTurns(buildChatTree(runningItems));
+  assert.deepEqual(
+    runningTurns[0].segments.map((s) =>
+      s.kind === 'assistant' ? s.node.item.id : s.nodes.map((n) => n.item.id),
+    ),
+    ['a1', ['agent1'], 'a2', 'a3'],
+  );
+
+  // Once finished at 00:00:25Z (after a2 and a3), it relocates after a3.
+  const finishedItems = runningItems.map((it) =>
+    it.id === 'agent1'
+      ? { ...it, result: { text: 'Done', isError: false }, endedAt: '2026-01-01T00:00:25Z' }
+      : it.id === 'child1'
+        ? { ...it, result: { text: 'ok', isError: false }, endedAt: '2026-01-01T00:00:24Z' }
+        : it,
+  );
+  const finishedTurns = chatStream.groupChatTurns(buildChatTree(finishedItems));
+  assert.deepEqual(
+    finishedTurns[0].segments.map((s) =>
+      s.kind === 'assistant' ? s.node.item.id : s.nodes.map((n) => n.item.id),
+    ),
+    ['a1', 'a2', 'a3', ['agent1']],
+  );
 });

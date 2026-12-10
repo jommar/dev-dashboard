@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { accessSync, constants, readFileSync } from 'node:fs';
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 const workflow = read('.github/workflows/ci.yml');
@@ -23,8 +23,11 @@ test('check script chains lint, format:check and test in that order', () => {
   for (const name of ['lint', 'format:check', 'test']) assert.ok(scripts[name], `script ${name}`);
 });
 
-test('gate job steps run in order', () => {
-  assert.match(workflow, /^on:\n {2}push:\n {4}branches: \[master\]\n {2}pull_request:/m);
+test('gate job steps run in order on release branch', () => {
+  assert.match(
+    workflow,
+    /^on:\n {2}push:\n {4}branches: \[release\]\n {2}pull_request:\n {4}branches: \[release\]/m,
+  );
   const check = job('check');
   assert.match(check, /node-version-file: \.nvmrc/);
   assert.match(check, /cache: npm/);
@@ -42,17 +45,22 @@ test('gate job steps run in order', () => {
   }
 });
 
-test('e2e job is separate and non-blocking', () => {
+test('e2e runs on release CI and in local pre-push hook', () => {
   const e2e = job('e2e');
   assert.match(e2e, /^\s+continue-on-error: true$/m);
   assert.doesNotMatch(e2e, /^\s+needs:/m);
   assert.ok(commands(e2e).includes('npx playwright install --with-deps chromium'));
-  // The specs are split across four runners; every shard of the count must be in the matrix.
   assert.ok(commands(e2e).includes('npm run test:ui -- --shard=${{ matrix.shard }}/4'));
   assert.match(e2e, /^\s+shard: \[1, 2, 3, 4\]$/m);
   assert.match(e2e, /^\s+fail-fast: false$/m);
   assert.ok(scripts['test:ui']);
   assert.doesNotMatch(job('check'), /test:ui/);
+  assert.match(scripts.prepare ?? '', /core\.hooksPath \.githooks/);
+
+  const hookUrl = new URL('../.githooks/pre-push', import.meta.url);
+  const hook = readFileSync(hookUrl, 'utf8');
+  accessSync(hookUrl, constants.X_OK);
+  assert.match(hook, /\bnpm run test:ui\b/);
 });
 
 test('permissions and concurrency are set', () => {

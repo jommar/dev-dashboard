@@ -540,3 +540,585 @@ test('HTTP routes wire acpWorkflow across launch/stop and ticket session opening
 
   await post('/api/claude/chat/stop', { session: 'ses_http_wf_1' });
 });
+
+test('live ACP workflow runs stream delta/item/state events to #/chat and support chat stop + Claude resume goTo', async (t) => {
+  const { home, stateDir, promptsDir } = makeEnv(t);
+  const claudeUuid = '11111111-2222-4333-8444-555555555555';
+  let callbacks = null;
+  let resolveDone;
+  let cancelCalled = false;
+  const fakeAcpClient = {
+    async start(opts) {
+      callbacks = opts;
+      opts.onSession?.(claudeUuid);
+      const done = new Promise((r) => {
+        resolveDone = r;
+      });
+      return {
+        sessionId: claudeUuid,
+        pid: 4242,
+        cancel() {
+          cancelCalled = true;
+          resolveDone({
+            sessionId: claudeUuid,
+            text: '',
+            truncated: false,
+            stopReason: 'cancelled',
+            denials: [],
+            cancelled: true,
+          });
+        },
+        done,
+      };
+    },
+  };
+
+  const acpWorkflow = createAcpWorkflow({ acpClient: fakeAcpClient, stateDir, home });
+  const stubSessions = makeStubSessions({ entriesAnswer: [] });
+  const launcher = createClaudeLauncher({
+    claudeSessions: stubSessions,
+    acpWorkflow,
+    stateDir,
+    home,
+    promptsDir,
+    log: () => {},
+  });
+  const chat = createClaudeChat({
+    claudeSessions: stubSessions,
+    acpClient: fakeAcpClient,
+    acpWorkflow,
+    stateDir,
+    home,
+    log: () => {},
+  });
+
+  const launched = await launcher.launch({ key: 'TAP-706', phase: INVESTIGATE });
+  assert.equal(launched.ticket.acpSessions.investigate.sessionId, claudeUuid);
+  assert.deepEqual(launched.ticket.goTo.investigate, {
+    kind: 'resume',
+    command: `cd ~/pathwise && claude --resume ${claudeUuid}`,
+  });
+
+  const received = [];
+  const handle = await chat.open({
+    session: claudeUuid,
+    sink: {
+      send(event, payload) {
+        received.push({ event, payload });
+        return true;
+      },
+    },
+  });
+  t.after(() => handle.close());
+
+  const hello = received.find((e) => e.event === 'hello')?.payload;
+  assert.ok(hello);
+  assert.equal(hello.state, 'working');
+  assert.equal(hello.live, true);
+  assert.deepEqual(hello.goTo, {
+    kind: 'resume',
+    command: `cd ~/pathwise && claude --resume ${claudeUuid}`,
+  });
+  assert.equal(hello.items.length, 1);
+  assert.equal(hello.items[0].kind, 'user');
+
+  // Stream live delta and tool call events without refreshing
+  callbacks.onText('Investigating TAP-706...');
+  callbacks.onUpdate({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'tool_live_1',
+    title: 'Read',
+    rawInput: { path: 'README.md' },
+  });
+  callbacks.onUpdate({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'tool_live_1',
+    status: 'completed',
+    rawOutput: 'ok',
+  });
+
+  assert.ok(
+    received.some((e) => e.event === 'delta' && e.payload.text === 'Investigating TAP-706...'),
+  );
+  assert.ok(
+    received.some(
+      (e) =>
+        e.event === 'item' &&
+        e.payload.item.kind === 'tool' &&
+        e.payload.item.id === 'tool_live_1' &&
+        e.payload.item.result?.text === 'ok',
+    ),
+  );
+
+  // Stop live workflow turn directly from #/chat
+  const stopRes = await chat.stop({ session: claudeUuid });
+  assert.deepEqual(stopRes, { ok: true });
+  assert.equal(cancelCalled, true);
+
+  await new Promise((r) => setTimeout(r, 20));
+  const idleState = received.find((e) => e.event === 'state' && e.payload.state === 'idle');
+  assert.ok(idleState);
+  assert.equal(idleState.payload.turn.outcome, 'stopped');
+});
+
+test('acpWorkflow preserves unattended allow by default and streams commands + subagent hierarchy', async (t) => {
+  const { home, stateDir, promptsDir } = makeEnv(t);
+  let callbacks = null;
+  let capturedOpts = null;
+  let resolveDone;
+  const fakeAcpClient = {
+    async start(opts) {
+      capturedOpts = opts;
+      callbacks = opts;
+      opts.onSession?.('ses_wf_sub_1');
+      const done = new Promise((r) => {
+        resolveDone = r;
+      });
+      return {
+        sessionId: 'ses_wf_sub_1',
+        pid: 4343,
+        cancel: () => {},
+        done,
+      };
+    },
+  };
+
+  const acpWorkflow = createAcpWorkflow({ acpClient: fakeAcpClient, stateDir, home });
+  const stubSessions = makeStubSessions({ entriesAnswer: [] });
+  const launcher = createClaudeLauncher({
+    claudeSessions: stubSessions,
+    acpWorkflow,
+    stateDir,
+    home,
+    promptsDir,
+    log: () => {},
+  });
+  const chat = createClaudeChat({
+    claudeSessions: stubSessions,
+    acpClient: fakeAcpClient,
+    acpWorkflow,
+    stateDir,
+    home,
+    log: () => {},
+  });
+
+  await launcher.launch({ key: 'TAP-707', phase: INVESTIGATE });
+  assert.equal(capturedOpts.permissionMode, 'allow');
+
+  callbacks.onCommands([{ name: 'review', description: 'Review PR', inputHint: '<pr>' }]);
+  callbacks.onUpdate({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'tool_parent',
+    title: 'Agent',
+    rawInput: { task: 'check' },
+  });
+  callbacks.onUpdate({
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: 'partial sub text' },
+    _meta: { claudeCode: { parentToolUseId: 'tool_parent' } },
+  });
+
+  const liveRun = acpWorkflow.getLiveRun('ses_wf_sub_1');
+  assert.deepEqual(liveRun.commands, [
+    { name: 'review', description: 'Review PR', inputHint: '<pr>' },
+  ]);
+  assert.deepEqual(liveRun.pendingSubagentText, { tool_parent: 'partial sub text' });
+
+  // Reconnect replay delivers commands in hello and pendingSubagentText as delta { text, parentId }
+  const received = [];
+  const handle = await chat.open({
+    session: 'ses_wf_sub_1',
+    sink: {
+      send(event, payload) {
+        received.push({ event, payload });
+        return true;
+      },
+    },
+  });
+  t.after(() => handle.close());
+
+  const hello = received.find((e) => e.event === 'hello').payload;
+  assert.deepEqual(hello.commands, [
+    { name: 'review', description: 'Review PR', inputHint: '<pr>' },
+  ]);
+  assert.ok(
+    received.some(
+      (e) =>
+        e.event === 'delta' &&
+        e.payload.text === 'partial sub text' &&
+        e.payload.parentId === 'tool_parent',
+    ),
+  );
+
+  // Explicit subagent_spawned / subagent_state_update and finishing flushes remaining subagent text
+  callbacks.onUpdate({
+    sessionUpdate: 'subagent_spawned',
+    subagentSessionId: 'sub_ses_1',
+    name: 'Reviewer',
+    task: 'Audit',
+    _meta: { claudeCode: { parentToolUseId: 'tool_parent' } },
+  });
+  callbacks.onUpdate({
+    sessionUpdate: 'subagent_state_update',
+    subagentSessionId: 'sub_ses_1',
+    state: 'completed',
+  });
+  resolveDone({
+    sessionId: 'ses_wf_sub_1',
+    text: 'done',
+    truncated: false,
+    stopReason: 'end_turn',
+    denials: [],
+    cancelled: false,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const runHistory = acpWorkflow.getRunHistory('ses_wf_sub_1');
+  assert.deepEqual(runHistory.commands, [
+    { name: 'review', description: 'Review PR', inputHint: '<pr>' },
+  ]);
+  assert.ok(
+    runHistory.items.some(
+      (it) =>
+        it.kind === 'assistant' && it.text === 'partial sub text' && it.parentId === 'tool_parent',
+    ),
+  );
+  assert.ok(
+    runHistory.items.some(
+      (it) =>
+        it.kind === 'subagent' &&
+        it.id === 'sub_ses_1' &&
+        it.status === 'completed' &&
+        it.parentId === 'tool_parent',
+    ),
+  );
+});
+
+test('claude-launcher self-heals stale stopped/failed ACP launch.json when transcript progressed after acpFinishedAt', async (t) => {
+  const { home, stateDir, promptsDir } = makeEnv(t);
+  const finishedAt = 1_700_000_000_000;
+
+  // TAP-801: groom stopped at finishedAt, transcript updated 60s later -> should self-heal to done
+  const dirHealed = path.join(stateDir, 'TAP-801');
+  fs.mkdirSync(dirHealed, { recursive: true });
+  fs.writeFileSync(
+    path.join(dirHealed, 'launch.json'),
+    JSON.stringify({
+      groom: {
+        name: 'TAP-801-groom',
+        launchedAt: finishedAt - 30_000,
+        id: 'ses_heal',
+        acpSessionId: 'ses_heal_1111',
+        acpAgent: 'claude',
+        acpLabel: 'Claude Code',
+        acpCommand: 'claude-agent-acp',
+        acpState: 'stopped',
+        acpStopReason: 'cancelled',
+        acpFinishedAt: finishedAt,
+      },
+    }),
+  );
+
+  // TAP-802: groom stopped at finishedAt, transcript mtime only 1s later (within 5s grace) -> stays failed
+  const dirGrace = path.join(stateDir, 'TAP-802');
+  fs.mkdirSync(dirGrace, { recursive: true });
+  fs.writeFileSync(
+    path.join(dirGrace, 'launch.json'),
+    JSON.stringify({
+      groom: {
+        name: 'TAP-802-groom',
+        launchedAt: finishedAt - 30_000,
+        id: 'ses_grac',
+        acpSessionId: 'ses_grace_2222',
+        acpAgent: 'claude',
+        acpLabel: 'Claude Code',
+        acpCommand: 'claude-agent-acp',
+        acpState: 'stopped',
+        acpStopReason: 'cancelled',
+        acpFinishedAt: finishedAt,
+      },
+    }),
+  );
+
+  const acpWorkflow = createAcpWorkflow({ acpClient: createAcpClient(), stateDir, home });
+  const stubSessions = {
+    ...makeStubSessions({ entriesAnswer: [] }),
+    lastActive: async () =>
+      new Map([
+        ['ses_heal_1111', finishedAt + 60_000],
+        ['ses_grace_2222', finishedAt + 1_000],
+      ]),
+  };
+  const launcher = createClaudeLauncher({
+    claudeSessions: stubSessions,
+    acpWorkflow,
+    stateDir,
+    home,
+    promptsDir,
+    log: () => {},
+  });
+
+  const listed = await launcher.list();
+  assert.equal(listed.tickets['TAP-801'].groom.state, 'done');
+  assert.equal(listed.tickets['TAP-802'].groom.state, 'failed');
+
+  const healedDisk = JSON.parse(fs.readFileSync(path.join(dirHealed, 'launch.json'), 'utf8'));
+  assert.equal(healedDisk.groom.acpState, 'done');
+  assert.equal(healedDisk.groom.acpStopReason, 'resumed');
+  assert.equal(healedDisk.groom.acpFinishedAt, finishedAt + 60_000);
+
+  const graceDisk = JSON.parse(fs.readFileSync(path.join(dirGrace, 'launch.json'), 'utf8'));
+  assert.equal(graceDisk.groom.acpState, 'stopped');
+});
+
+test('claude-chat onSessionTurnState syncs resumed workflow session state back to launch.json', async (t) => {
+  const { home, stateDir, promptsDir } = makeEnv(t);
+  const ticketDir = path.join(stateDir, 'TAP-803');
+  fs.mkdirSync(ticketDir, { recursive: true });
+  const launchFile = path.join(ticketDir, 'launch.json');
+  fs.writeFileSync(
+    launchFile,
+    JSON.stringify({
+      groom: {
+        name: 'TAP-803-groom',
+        launchedAt: 1_000,
+        id: 'ses_sync',
+        acpSessionId: 'ses_sync_3333',
+        acpAgent: 'claude',
+        acpLabel: 'Claude Code',
+        acpCommand: 'claude-agent-acp',
+        acpState: 'stopped',
+        acpStopReason: 'cancelled',
+        acpFinishedAt: 2_000,
+      },
+    }),
+  );
+
+  let resolveDone;
+  const fakeAcpClient = {
+    start: async ({ sessionId, onSession }) => {
+      onSession?.(sessionId);
+      return {
+        sessionId,
+        pid: 99999,
+        cancel: async () => {},
+        done: new Promise((resolve) => {
+          resolveDone = resolve;
+        }),
+      };
+    },
+  };
+
+  const acpWorkflow = createAcpWorkflow({ acpClient: fakeAcpClient, stateDir, home });
+  const launcher = createClaudeLauncher({
+    claudeSessions: makeStubSessions({ entriesAnswer: [] }),
+    acpWorkflow,
+    stateDir,
+    home,
+    promptsDir,
+    log: () => {},
+  });
+  const chat = createClaudeChat({
+    claudeSessions: makeStubSessions({ entriesAnswer: [] }),
+    acpClient: fakeAcpClient,
+    acpWorkflow,
+    stateDir,
+    home,
+    log: () => {},
+    onSessionTurnState: (sessionId, update) => launcher.syncAcpSessionState(sessionId, update),
+  });
+
+  await chat.send({ session: 'ses_sync_3333', message: 'finish up' });
+  await new Promise((r) => setTimeout(r, 20));
+  const whileWorking = JSON.parse(fs.readFileSync(launchFile, 'utf8'));
+  assert.equal(whileWorking.groom.acpState, 'working');
+  assert.equal(whileWorking.groom.acpStopReason, undefined);
+
+  resolveDone({
+    sessionId: 'ses_sync_3333',
+    text: 'All set',
+    truncated: false,
+    stopReason: 'end_turn',
+    denials: [],
+    cancelled: false,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  const afterDone = JSON.parse(fs.readFileSync(launchFile, 'utf8'));
+  assert.equal(afterDone.groom.acpState, 'done');
+  assert.equal(afterDone.groom.acpStopReason, 'end_turn');
+  assert.ok(Number.isFinite(afterDone.groom.acpFinishedAt));
+});
+
+test('ACP metadata: acpWorkflow.subscribe forwards toolKind/locations, streams and flushes agent_thought_chunk, and broadcasts/replays plan', async (t) => {
+  const { home, pathwise, stateDir } = makeEnv(t);
+  let callbacks = null;
+  let resolveDone;
+  const fakeAcpClient = {
+    async start(opts) {
+      callbacks = opts;
+      opts.onSession?.('ses_wf_meta_1');
+      return {
+        sessionId: 'ses_wf_meta_1',
+        pid: 4444,
+        cancel: () => {},
+        done: new Promise((resolve) => {
+          resolveDone = resolve;
+        }),
+      };
+    },
+  };
+
+  const acpWorkflow = createAcpWorkflow({ acpClient: fakeAcpClient, stateDir, home });
+  t.after(() => acpWorkflow.close());
+  const stubSessions = makeStubSessions({ entriesAnswer: [] });
+  const chat = createClaudeChat({
+    claudeSessions: stubSessions,
+    acpClient: fakeAcpClient,
+    acpWorkflow,
+    stateDir,
+    home,
+    log: () => {},
+  });
+  t.after(() => chat.close());
+
+  const subEvents = [];
+  const unsubscribe = acpWorkflow.subscribe((sessionId, event, payload) => {
+    subEvents.push({ sessionId, event, payload });
+  });
+  t.after(() => unsubscribe());
+
+  await acpWorkflow.launch({
+    key: 'TAP-790',
+    phase: INVESTIGATE,
+    name: 'TAP-790-investigate',
+    prompt: 'investigate metadata',
+    cwd: pathwise,
+  });
+
+  callbacks.onUpdate({
+    sessionUpdate: 'agent_thought_chunk',
+    content: { type: 'text', text: 'Analyzing ' },
+  });
+  callbacks.onUpdate({
+    sessionUpdate: 'agent_thought_chunk',
+    content: { type: 'text', text: 'workflow' },
+  });
+
+  assert.deepEqual(
+    subEvents
+      .filter((e) => e.sessionId === 'ses_wf_meta_1' && e.event === 'thought')
+      .map((e) => e.payload),
+    [{ text: 'Analyzing ' }, { text: 'workflow' }],
+  );
+
+  const rawLocations = [
+    { path: '/work/app.js', line: 42 },
+    { path: '/work/util.js' },
+    { path: '/work/zero.js', line: 0 },
+    ...Array.from({ length: 22 }, (_, i) => ({ path: `/work/wf-${i + 1}.js`, line: i + 1 })),
+  ];
+  callbacks.onUpdate({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'wf_tool_1',
+    title: 'Read',
+    kind: 'read',
+    rawInput: { file_path: '/work/app.js' },
+    locations: rawLocations,
+  });
+
+  const items = subEvents
+    .filter((e) => e.sessionId === 'ses_wf_meta_1' && e.event === 'item')
+    .map((e) => e.payload.item);
+  assert.ok(
+    items.some((item) => item.kind === 'thought' && item.text === 'Analyzing workflow'),
+    'pending thought flushes to a kind: thought item on tool_call',
+  );
+  const toolItem = items.find((item) => item.id === 'wf_tool_1');
+  assert.ok(toolItem, 'tool_call emits a tool item');
+  assert.equal(toolItem.toolKind, 'read');
+  assert.ok(Array.isArray(toolItem.locations));
+  assert.equal(toolItem.locations.length, 20);
+  assert.deepEqual(toolItem.locations[0], { path: '/work/app.js', line: 42 });
+  assert.deepEqual(toolItem.locations[1], { path: '/work/util.js' });
+  for (const loc of toolItem.locations) {
+    assert.equal(typeof loc.path, 'string');
+    assert.ok(loc.path.length > 0);
+    if (Object.hasOwn(loc, 'line')) {
+      assert.ok(Number.isInteger(loc.line) && loc.line >= 1);
+    }
+  }
+
+  const rawPlanEntries = Array.from({ length: 52 }, (_, i) => ({
+    content: `Workflow step ${i + 1}`,
+    status: i === 0 ? 'in_progress' : 'pending',
+    priority: i === 0 ? 'high' : 'low',
+  }));
+  callbacks.onUpdate({
+    sessionUpdate: 'plan',
+    entries: rawPlanEntries,
+  });
+
+  const planEvents = subEvents
+    .filter((e) => e.sessionId === 'ses_wf_meta_1' && e.event === 'plan')
+    .map((e) => e.payload);
+  assert.equal(planEvents.length, 1);
+  assert.equal(planEvents[0].entries.length, 50);
+  assert.deepEqual(planEvents[0].entries[0], {
+    content: 'Workflow step 1',
+    status: 'in_progress',
+    priority: 'high',
+  });
+
+  const received = [];
+  const handle = await chat.open({
+    session: 'ses_wf_meta_1',
+    sink: {
+      send(event, payload) {
+        received.push({ event, payload });
+        return true;
+      },
+      end() {},
+    },
+  });
+  t.after(() => handle.close());
+
+  const hello = received.find((e) => e.event === 'hello')?.payload;
+  assert.ok(hello);
+  assert.ok(
+    hello.items.some((item) => item.kind === 'thought' && item.text === 'Analyzing workflow'),
+  );
+  const replayedTool = hello.items.find((item) => item.id === 'wf_tool_1');
+  assert.equal(replayedTool?.toolKind, 'read');
+  assert.equal(replayedTool?.locations?.length, 20);
+  assert.equal(hello.plan?.length, 50);
+  assert.deepEqual(hello.plan?.[0], {
+    content: 'Workflow step 1',
+    status: 'in_progress',
+    priority: 'high',
+  });
+
+  callbacks.onUpdate({
+    sessionUpdate: 'agent_thought_chunk',
+    content: { type: 'text', text: 'Done thinking' },
+  });
+  resolveDone({
+    sessionId: 'ses_wf_meta_1',
+    text: '',
+    truncated: false,
+    stopReason: 'end_turn',
+    denials: [],
+    cancelled: false,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.ok(
+    subEvents.some(
+      (e) =>
+        e.sessionId === 'ses_wf_meta_1' &&
+        e.event === 'item' &&
+        e.payload.item.kind === 'thought' &&
+        e.payload.item.text === 'Done thinking',
+    ),
+    'trailing thought flushes to a kind: thought item when workflow turn ends',
+  );
+});

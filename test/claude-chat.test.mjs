@@ -167,8 +167,12 @@ test('scenario 1: what the CLI says reaches an open stream as delta, item and st
   await child.emitLine(resultLine({ denials: ['Write'] }));
   await child.close(0);
 
-  assert.deepEqual(sink.events(), ['delta', 'delta', 'item', 'item', 'item', 'state']);
-  assert.deepEqual(sink.of('delta'), [{ text: 'Hel' }, { text: 'lo' }]);
+  assert.deepEqual(sink.events(), ['delta', 'delta', 'item', 'item', 'item', 'delta', 'state']);
+  assert.deepEqual(sink.of('delta'), [
+    { text: 'Hel' },
+    { text: 'lo' },
+    { text: 'x', parentId: 'toolu_1' },
+  ]);
   const items = sink.of('item').map(({ item }) => item);
   assert.deepEqual(items[0], { id: 'a-1', kind: 'assistant', text: 'Hello' });
   assert.deepEqual([items[1].id, items[1].result], ['toolu_1', null]);
@@ -979,4 +983,375 @@ test('over 500 records the newest are the ones kept, whatever order the folder i
   assert.equal(ids[0], idOf(total), 'the newest chat is listed first');
   assert.equal(ids.length, 100);
   assert.equal(ids.at(-1), idOf(total - 99));
+});
+
+test('readHistory loads <sessionId>/subagents/agent-*.jsonl and skips live-turn subagents via historyEnd guard', async (t) => {
+  const env = await chatEnvironment(t);
+  env.seedRecord(UUID_1);
+  const mainFile = env.writeTranscript(UUID_1, [
+    tUser('u1', null, 'run subagent'),
+    tAssistant('a1', 'u1', [tToolUse('toolu_prior', 'Agent', { prompt: 'prior' })]),
+    tToolResult('r1', 'a1', 'toolu_prior', 'prior result', false),
+    tAssistant('a2', 'r1', [tText('prior done')]),
+  ]);
+
+  const subDir = path.join(path.dirname(mainFile), UUID_1, 'subagents');
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(subDir, 'agent-prior.meta.json'),
+    JSON.stringify({ agentType: 'Explore', toolUseId: 'toolu_prior' }),
+  );
+  fs.writeFileSync(
+    path.join(subDir, 'agent-prior.jsonl'),
+    [
+      tUser('su1', null, 'prior sub prompt', { isSidechain: true }),
+      tAssistant('sa1', 'su1', [tText('prior sub reply')], { isSidechain: true }),
+    ]
+      .map((l) => JSON.stringify(l))
+      .join('\n'),
+  );
+
+  // Idle stream includes interleaved subagent items with parentId
+  const idleStream = await env.openStream(UUID_1);
+  const idleHello = idleStream.sink.messages[0].payload;
+  assert.ok(
+    idleHello.items.some(
+      (it) =>
+        it.kind === 'assistant' && it.text === 'prior sub reply' && it.parentId === 'toolu_prior',
+    ),
+  );
+  idleStream.handle.close();
+
+  // Start a new turn on the same session and simulate a live subagent written after turn start
+  const { child } = await startTurn(env, { session: UUID_1, message: 'live subagent turn' });
+  await child.emitLine(toolUseLine('la1', 'toolu_live', 'Agent', { prompt: 'live' }));
+  await child.emitLine(
+    assistantTextLine('lsa1', 'live sub stream', { parent_tool_use_id: 'toolu_live' }),
+  );
+  fs.writeFileSync(
+    path.join(subDir, 'agent-live.meta.json'),
+    JSON.stringify({ agentType: 'Explore', toolUseId: 'toolu_live' }),
+  );
+  fs.writeFileSync(
+    path.join(subDir, 'agent-live.jsonl'),
+    [tAssistant('lsa1', null, [tText('live sub stream')], { isSidechain: true })]
+      .map((l) => JSON.stringify(l))
+      .join('\n'),
+  );
+
+  const liveStream = await env.openStream(UUID_1);
+  const liveHello = liveStream.sink.messages[0].payload;
+  // Prior subagent from disk is still in history; live subagent appears only once (from turn.items)
+  assert.equal(
+    liveHello.items.filter((it) => it.id === 'sa1' && it.parentId === 'toolu_prior').length,
+    1,
+  );
+  assert.equal(
+    liveHello.items.filter((it) => it.id === 'lsa1' && it.parentId === 'toolu_live').length,
+    1,
+  );
+  liveStream.handle.close();
+  await child.close(0);
+});
+
+async function createAcpChatHarness(t) {
+  const { createClaudeChat } = await import('../backend/claude-chat.mjs');
+  const root = scratchDir(t, 'acp-chat-');
+  const home = path.join(root, 'home');
+  const stateDir = path.join(root, 'claude');
+  fs.mkdirSync(path.join(home, 'pathwise'), { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const turns = [];
+  let seq = 0;
+  const fakeAcpClient = {
+    async start(opts) {
+      seq += 1;
+      const sessionId = opts.sessionId ?? `ses_acp_chat_${seq}`;
+      opts.onSession?.(sessionId);
+      let resolveDone;
+      const done = new Promise((resolve) => {
+        resolveDone = resolve;
+      });
+      const entry = { sessionId, opts, resolveDone };
+      turns.push(entry);
+      return {
+        sessionId,
+        pid: 5000 + seq,
+        cancel: () => {},
+        done,
+      };
+    },
+  };
+
+  const stubSessions = {
+    entries: async () => [],
+    isHeld: () => false,
+    transcriptFile: async () => null,
+  };
+
+  const chat = createClaudeChat({
+    claudeSessions: stubSessions,
+    acpClient: fakeAcpClient,
+    stateDir,
+    home,
+    log: () => {},
+  });
+  t.after(() => chat.close());
+
+  const openRecordingStream = async (session) => {
+    const messages = [];
+    const handle = await chat.open({
+      session,
+      sink: {
+        send(event, payload) {
+          messages.push({ event, payload });
+          return true;
+        },
+        end() {},
+      },
+    });
+    t.after(() => handle.close());
+    return { messages, handle };
+  };
+
+  return { chat, turns, openRecordingStream };
+}
+
+test('ACP metadata: forwards bounded toolKind/locations, streams and flushes agent_thought_chunk, and broadcasts/replays bounded plan', async (t) => {
+  const { chat, turns, openRecordingStream } = await createAcpChatHarness(t);
+
+  const started = await chat.send({
+    message: 'inspect workspace',
+    agent: 'custom',
+    command: 'fake-acp',
+  });
+  const turn = turns[0];
+  const live = await openRecordingStream(started.session);
+  live.messages.length = 0;
+
+  turn.opts.onUpdate({
+    sessionUpdate: 'agent_thought_chunk',
+    content: { type: 'text', text: 'Checking ' },
+  });
+  turn.opts.onUpdate({
+    sessionUpdate: 'agent_thought_chunk',
+    content: { type: 'text', text: 'files...' },
+  });
+
+  assert.deepEqual(
+    live.messages.filter((m) => m.event === 'thought').map((m) => m.payload),
+    [{ text: 'Checking ' }, { text: 'files...' }],
+  );
+
+  const rawLocations = [
+    { path: '/work/a.js', line: 12 },
+    { path: '/work/b.js' },
+    { path: '/work/bad-zero.js', line: 0 },
+    { path: '/work/bad-neg.js', line: -3 },
+    { path: '/work/bad-float.js', line: 2.5 },
+    { path: '' },
+    null,
+    ...Array.from({ length: 22 }, (_, i) => ({ path: `/work/extra-${i + 1}.js`, line: i + 1 })),
+  ];
+  turn.opts.onUpdate({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'tool_meta_1',
+    title: 'Read',
+    kind: 'read',
+    rawInput: { file_path: '/work/a.js' },
+    locations: rawLocations,
+  });
+
+  const emittedItems = live.messages.filter((m) => m.event === 'item').map((m) => m.payload.item);
+  const flushedThought = emittedItems.find(
+    (item) => item.kind === 'thought' && item.text === 'Checking files...',
+  );
+  assert.ok(flushedThought, 'pending thought flushes to a kind: thought item on tool_call');
+
+  const toolItem = emittedItems.find((item) => item.id === 'tool_meta_1');
+  assert.ok(toolItem, 'tool_call emits a tool item');
+  assert.equal(toolItem.toolKind, 'read');
+  assert.ok(Array.isArray(toolItem.locations), 'tool item includes locations array');
+  assert.equal(toolItem.locations.length, 20, 'locations are bounded to at most 20 valid entries');
+  assert.deepEqual(toolItem.locations[0], { path: '/work/a.js', line: 12 });
+  assert.deepEqual(toolItem.locations[1], { path: '/work/b.js' });
+  for (const loc of toolItem.locations) {
+    assert.equal(typeof loc.path, 'string');
+    assert.ok(loc.path.length > 0);
+    if (Object.hasOwn(loc, 'line')) {
+      assert.ok(Number.isInteger(loc.line) && loc.line >= 1, 'line must be a positive integer');
+    }
+  }
+
+  const rawPlanEntries = Array.from({ length: 55 }, (_, i) => ({
+    content: `Step ${i + 1}`,
+    status: i === 0 ? 'completed' : i === 1 ? 'in_progress' : 'pending',
+    priority: i === 0 ? 'high' : i === 1 ? 'medium' : 'low',
+  }));
+  turn.opts.onUpdate({
+    sessionUpdate: 'plan',
+    entries: rawPlanEntries,
+  });
+
+  const planEvents = live.messages.filter((m) => m.event === 'plan').map((m) => m.payload);
+  assert.equal(planEvents.length, 1);
+  assert.equal(planEvents[0].entries.length, 50, 'plan entries are bounded to at most 50');
+  assert.deepEqual(planEvents[0].entries[0], {
+    content: 'Step 1',
+    status: 'completed',
+    priority: 'high',
+  });
+  assert.deepEqual(planEvents[0].entries[1], {
+    content: 'Step 2',
+    status: 'in_progress',
+    priority: 'medium',
+  });
+
+  const reconnectLive = await openRecordingStream(started.session);
+  const liveHello = reconnectLive.messages[0].payload;
+  assert.ok(
+    liveHello.items.some((item) => item.kind === 'thought' && item.text === 'Checking files...'),
+    'hello replays flushed thought item while live',
+  );
+  const replayedTool = liveHello.items.find((item) => item.id === 'tool_meta_1');
+  assert.equal(replayedTool?.toolKind, 'read');
+  assert.equal(replayedTool?.locations?.length, 20);
+  assert.equal(liveHello.plan?.length, 50, 'hello.plan replays bounded plan entries');
+  assert.deepEqual(liveHello.plan?.[0], {
+    content: 'Step 1',
+    status: 'completed',
+    priority: 'high',
+  });
+
+  turn.opts.onUpdate({
+    sessionUpdate: 'agent_thought_chunk',
+    content: { type: 'text', text: 'Final check' },
+  });
+  turn.resolveDone({
+    sessionId: started.session,
+    text: '',
+    truncated: false,
+    stopReason: 'end_turn',
+    denials: [],
+    cancelled: false,
+  });
+  await flush(10);
+
+  assert.ok(
+    live.messages.some(
+      (m) =>
+        m.event === 'item' &&
+        m.payload.item.kind === 'thought' &&
+        m.payload.item.text === 'Final check',
+    ),
+    'trailing thought flushes to a kind: thought item when the turn ends',
+  );
+
+  const afterTurn = await openRecordingStream(started.session);
+  const idleHello = afterTurn.messages[0].payload;
+  assert.ok(
+    idleHello.items.some((item) => item.kind === 'thought' && item.text === 'Checking files...'),
+  );
+  assert.ok(idleHello.items.some((item) => item.kind === 'thought' && item.text === 'Final check'));
+  const persistedTool = idleHello.items.find((item) => item.id === 'tool_meta_1');
+  assert.equal(persistedTool?.toolKind, 'read');
+  assert.equal(persistedTool?.locations?.length, 20);
+});
+
+test('pendingPermissions: list() reports pendingPermissions count only while approvals are pending', async (t) => {
+  const { chat, turns, openRecordingStream } = await createAcpChatHarness(t);
+
+  const idleStarted = await chat.send({
+    message: 'idle chat',
+    agent: 'custom',
+    command: 'fake-acp',
+  });
+  turns[0].resolveDone({
+    sessionId: idleStarted.session,
+    text: 'done',
+    truncated: false,
+    stopReason: 'end_turn',
+    denials: [],
+    cancelled: false,
+  });
+  await flush(10);
+
+  const awaitingStarted = await chat.send({
+    message: 'needs approval',
+    agent: 'custom',
+    command: 'fake-acp',
+  });
+  const live = await openRecordingStream(awaitingStarted.session);
+  const permissionDecision = turns[1].opts.onPermissionRequest({
+    toolCall: { toolCallId: 'tc_perm_1', title: 'Bash', kind: 'execute' },
+    options: [{ optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' }],
+  });
+
+  const pendingEvent = live.messages.find(
+    (m) => m.event === 'permission' && m.payload.status === 'pending',
+  );
+  assert.ok(pendingEvent, 'permission request is broadcast');
+
+  const whilePending = await chat.list();
+  const awaitingChat = whilePending.find((c) => c.id === awaitingStarted.session);
+  const idleChat = whilePending.find((c) => c.id === idleStarted.session);
+  assert.equal(awaitingChat?.pendingPermissions, 1);
+  assert.equal(Object.hasOwn(idleChat, 'pendingPermissions'), false);
+  assert.equal(idleChat?.pendingPermissions, undefined);
+
+  await chat.respondPermission({
+    session: awaitingStarted.session,
+    requestId: pendingEvent.payload.requestId,
+    optionId: 'allow-once',
+  });
+  await permissionDecision;
+
+  const afterResolved = await chat.list();
+  const resolvedChat = afterResolved.find((c) => c.id === awaitingStarted.session);
+  assert.equal(Object.hasOwn(resolvedChat, 'pendingPermissions'), false);
+  assert.equal(resolvedChat?.pendingPermissions, undefined);
+
+  turns[1].resolveDone({
+    sessionId: awaitingStarted.session,
+    text: 'finished',
+    truncated: false,
+    stopReason: 'end_turn',
+    denials: [],
+    cancelled: false,
+  });
+  await flush(10);
+});
+
+test('runningSince: list() exposes ISO timestamp while a run is active and omits it once finished', async (t) => {
+  const { chat, turns } = await createAcpChatHarness(t);
+
+  const started = await chat.send({
+    message: 'run task',
+    agent: 'custom',
+    command: 'fake-acp',
+  });
+
+  const whileRunning = await chat.list();
+  const activeChat = whileRunning.find((c) => c.id === started.session);
+  assert.equal(activeChat?.state, 'working');
+  assert.equal(typeof activeChat?.runningSince, 'string');
+  assert.match(activeChat.runningSince, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+  assert.equal(Number.isNaN(Date.parse(activeChat.runningSince)), false);
+
+  turns[0].resolveDone({
+    sessionId: started.session,
+    text: 'done',
+    truncated: false,
+    stopReason: 'end_turn',
+    denials: [],
+    cancelled: false,
+  });
+  await flush(10);
+
+  const afterFinished = await chat.list();
+  const finishedChat = afterFinished.find((c) => c.id === started.session);
+  assert.equal(finishedChat?.state, 'done');
+  assert.equal(Object.hasOwn(finishedChat, 'runningSince'), false);
+  assert.equal(finishedChat?.runningSince, undefined);
 });

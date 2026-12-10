@@ -799,15 +799,19 @@ chat facet) and `ui/chat-stream.js` (the client reducer).
   ends on the process `close`, not on `result`, and the stop timers are cleared on that end. SIGINT leaves
   the session resumable, and a turn stopped by the user ends `stopped` whether or not the CLI printed a
   `result`. `handler.close()` sends SIGTERM to every turn's child and ends every stream.
-- **History first, then the stream, in one `hello`.** `GET /api/claude/chat/stream?session=<uuid>` is an
+- **History first, then the stream, in one `hello`.** `GET /api/claude/chat/stream?session=<id>` is an
   explicit branch in `http-app.mjs` (a table route is always a JSON reply). It writes `hello` first, with
-  the whole chat (`items`, `state`, `live`, `truncated`, `turn`), then `item` (upsert by id), `delta` and
-  `state`. While a turn runs, history is read only up to the transcript's size when the turn started and
-  the turn's own items come from its live buffer (at most 500), so nothing is listed twice; `open()` reads
-  again if a turn starts or ends while it waits. On the client `chatReducer` makes `hello` **replace** the
-  view (that is also how a reconnect and Refresh heal), ignores every event before it, and keeps a
-  cut-short reply as an assistant item (`partial-<n>`) when the turn goes idle. `delta` is dropped for a
-  client that has not drained; `item` and `state` are always written. `state: "working"` with
+  the whole chat (`items`, `state`, `live`, `truncated`, `turn`, `commands`, `pendingPermissions`), then `item`
+  (upsert by id, preserving `parentId` and `subagent` items), `delta` (top-level or `{ text, parentId }` for
+  subagents), `commands` (from ACP `available_commands_update`), `permission` (from ACP
+  `session/request_permission`), and `state`. While a turn runs, history is read only up to the transcript's
+  size when the turn started and the turn's own items come from its live buffer (at most 500), so nothing is
+  listed twice; `open()` reads again if a turn starts or ends while it waits. On the client `chatReducer`
+  makes `hello` **replace** the view (that is also how a reconnect and Refresh heal), ignores every event
+  before it, batches `delta` per `parentId` per animation frame (`useChatSession`), groups nested subagent
+  traffic via `buildChatTree`, and keeps a cut-short top-level or subagent reply as an assistant item
+  (`partial-<n>` / `partial-sub-...`) when the turn goes idle. `delta` is dropped for a client that has not
+  drained; `item`, `commands`, `permission`, and `state` are always written. `state: "working"` with
   `live: false` is a session working outside the chat: read-only, never stoppable. A refused stream is a
   JSON error, because the headers go out with the first event. The stream answers a cross-site
   `Sec-Fetch-Site` with 403 `INVALID_ORIGIN` directly (deliberate: the code is not in the error allow-list
@@ -818,7 +822,17 @@ chat facet) and `ui/chat-stream.js` (the client reducer).
   never show in another. Do not replace the key with an effect that resets pieces of state. The stream is
   one `EventSource`, open only while the Chat screen is active and shows a session (`useChatSession`), and
   deltas are batched per animation frame.
-- **The composer is `readOnly` plus `aria-disabled`, never `disabled`, while a turn works.** A natively
+- **A live turn takes a message mid-turn.** While the chat's own turn (or a workflow run it shows) works,
+  Send steers the message into it (`_session/steering`, only when the agent's initialize reply has
+  `_meta.steering.supported`; `steer()` in `acp-client.mjs`, `steerTurn` in `claude-chat.mjs`, `steer` in
+  `acp-workflow.mjs`) and the server adds the user item; no steering means `chat_busy` as before. A failed
+  ACP turn's `turn.error` is the agent's own words (`agentErrorText`, `err.agentMessage`, never `message`,
+  so never logged), a refused send or ACP prompt carries them as the envelope's `detail` (`CLAUDE_FAILED`
+  only), and a completed turn ended by `refusal`, `max_tokens` or `max_turn_requests`
+  (`EARLY_STOP_REASONS`) has it as `turn.reason`. Tool items carry optional ISO `startedAt` / `endedAt`;
+  subagent trees start collapsed and show their run time.
+- **The composer is `readOnly` plus `aria-disabled`, never `disabled`, while it waits** (sending,
+  loading, a session working outside the chat). A natively
   disabled textarea drops the writer's focus, and the reason (`chat-disabled-reason`, tied by
   `aria-describedby`) is always shown in words. Send is disabled with it. Stop shows only while `live`; a
   session running outside the chat has no Stop and gets Refresh instead. A refused send or stop is worded
@@ -852,7 +866,8 @@ chat facet) and `ui/chat-stream.js` (the client reducer).
   chat is `chat-<8 hex>` in labels, never a made-up key.
 - **One place registers the tab, one place holds the routes.** `READY_TABS` in `ui-react/App.jsx` (Chat
   follows Pull Requests; `hashFor` keeps the `?session=` query for `chat`, as it keeps Releases' `?view=`)
-  and the three literal paths in `ui-react/lib/api.js` (`sendChat`, `stopChat`, `openChatStream`), which
+  and the four literal paths in `ui-react/lib/api.js` (`sendChat`, `stopChat`, `respondChatPermission`,
+  `openChatStream`), which
   the contract test reads. The primary route row is pinned by a test, so a new tab goes in the tools row.
   `ui-react/styles/chat.css` follows the board stylesheet rules (every selector starts `.chat`, tokens only,
   no hex, short named transitions, a reduced-motion block, no `columns:`) and is imported after `board.css`.
@@ -866,9 +881,11 @@ chat facet) and `ui/chat-stream.js` (the client reducer).
 - **Known limits, so nobody "fixes" them by accident.** (a) `npm run dev` restarts through nodemon's
   SIGUSR2, which `server.mjs` does not handle, so its SIGTERM cleanup does not run and a `claude` child
   mid-turn can outlive a dev restart. Production `npm start` handles SIGTERM. This was deliberately left
-  alone: switching nodemon to SIGTERM would also stop every managed service on each dev restart. (b) Chat
-  turns pass no permission flag, so a tool that needs approval is denied (listed in the turn's `denials`
-  and shown as a note); there is no in-app approve or deny. (c) `costUsd` on a turn is the CLI's
+  alone: switching nodemon to SIGTERM would also stop every managed service on each dev restart. (b) Standalone
+  ACP chats use interactive `permissionMode: 'interactive'` (`session/request_permission` -> SSE `permission` ->
+  `POST /api/claude/chat/permission`); background ticket workflows (`acp-workflow.mjs`) intentionally preserve
+  unattended `permissionMode: 'allow'` (plus fail-closed `spec-review` filter). Any rejected or cancelled
+  tool call is recorded in `denials` and shown in the turn note. (c) `costUsd` on a turn is the CLI's
   `total_cost_usd`, cumulative for a resumed session, not per turn; the Chat head shows it as "Session
   cost so far" only while idle (`costLabel` in `ui/chat-stream.js`). That the total is cumulative on the
   real CLI is not verified. (d)

@@ -323,6 +323,8 @@ export function createHttpHandler({ settings, manager, integrations = {} }) {
       acpWorkflow,
       acpDialog,
       launchedName: (id) => claudeLauncher.launchedName?.(id) ?? null,
+      onSessionTurnState: (sessionId, update) =>
+        claudeLauncher.syncAcpSessionState?.(sessionId, update),
     });
   claudeChatRef = claudeChat;
   const claudeUsage = integrations.claudeUsage || createUsageReader({ harness });
@@ -563,17 +565,22 @@ export function createHttpHandler({ settings, manager, integrations = {} }) {
       claudeArtifacts.readProof(queryParam(req, 'key'), queryParam(req, 'run')),
     // The chat module validates the body, so nothing is read or started for a bad one.
     'POST /api/claude/chat/send': async (req) => {
-      const { message, session, agent, command } = await readJson(req);
+      const { message, session, agent, command, ticket } = await readJson(req);
       return claudeChat.send({
         message,
         session,
         ...(agent !== undefined && { agent }),
         ...(command !== undefined && { command }),
+        ...(ticket !== undefined && { ticket }),
       });
     },
     'POST /api/claude/chat/stop': async (req) => {
       const { session } = await readJson(req);
       return claudeChat.stop({ session });
+    },
+    'POST /api/claude/chat/permission': async (req) => {
+      const { session, requestId, optionId, outcome } = await readJson(req);
+      return claudeChat.respondPermission({ session, requestId, optionId, outcome });
     },
     // Ends the process of a listed session the CLI still labels `working` (the Sessions drawer's Stop).
     'POST /api/claude/stop': async (req) => {
@@ -1149,6 +1156,7 @@ export function createHttpHandler({ settings, manager, integrations = {} }) {
         'INVALID_LINK',
         'INVALID_SESSION',
         'INVALID_MESSAGE',
+        'INVALID_PERMISSION',
         'INVALID_AGENT',
         'ACP_CANCELLED',
         'WATCH_DISABLED',
@@ -1211,6 +1219,8 @@ export function createHttpHandler({ settings, manager, integrations = {} }) {
               ? error.errors || []
               : [],
         ...(code === 'SETUP_REQUIRED' ? { setup: settings.getSetupStatus() } : {}),
+        ...(code === 'CLAUDE_FAILED' &&
+          typeof error.detail === 'string' && { detail: error.detail }),
       });
     }
   };
